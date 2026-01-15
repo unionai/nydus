@@ -133,4 +133,4 @@ require (
 	gotest.tools/v3 v3.5.2 // indirect
 )
 
-replace github.com/containerd/containerd/v2 => github.com/nydusaccelerator/containerd/v2 v2.0.0-20250528024712-b96732f49d37
+replace github.com/containerd/containerd/v2 => github.com/unionai/containerd/v2 v2.0.0-20260115182712-dc4bde7b8a02
