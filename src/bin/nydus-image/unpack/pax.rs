@@ -579,7 +579,7 @@ impl PAXUtil {
 
         header
             .set_link_name(&path)
-            .with_context(|| format!("fail to set header link again for {:?}", path))?;
+            .with_context(|| format!("fail to set header link again for {path:?}"))?;
 
         Ok(Some(extension))
     }
@@ -605,7 +605,7 @@ impl PAXUtil {
 
         header
             .set_path(&path)
-            .with_context(|| format!("fail to set header path again for {:?}", path))?;
+            .with_context(|| format!("fail to set header path again for {path:?}"))?;
 
         Ok(Some(extension))
     }
@@ -694,7 +694,7 @@ impl Util {
         bs[bs.len() - 1] = b' ';
         bs[bs.len() - 2] = 0o0;
 
-        let o = format!("{:o}", sum);
+        let o = format!("{sum:o}");
         let value = o.bytes().rev().chain(repeat(b'0'));
         for (slot, value) in bs.iter_mut().rev().skip(2).zip(value) {
             *slot = value;
@@ -774,7 +774,7 @@ impl Read for ChunkReader {
                     Some(chunk) => self.load_chunk(chunk.as_ref()).map_err(|err| {
                         Error::new(
                             ErrorKind::InvalidData,
-                            format!("fail to load chunk, error: {}", err),
+                            format!("fail to load chunk, error: {err}"),
                         )
                     })?,
                 }

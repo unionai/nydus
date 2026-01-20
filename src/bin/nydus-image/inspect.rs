@@ -138,10 +138,7 @@ impl RafsInspector {
             };
 
             println!(
-                r#"{}    {inode_number:<8} {name:?}"#,
-                sign,
-                name = f,
-                inode_number = ino,
+                r#"{sign}    {ino:<8} {f:?}"#,
             );
 
             Ok(RafsInodeWalkAction::Continue)
@@ -188,7 +185,7 @@ impl RafsInspector {
             self.parent_inodes.push(self.cur_dir_ino);
             self.cur_dir_ino = n;
         } else {
-            println!("{} is {}", dir_name, err);
+            println!("{dir_name} is {err}");
         }
 
         Ok(None)
@@ -718,7 +715,7 @@ impl Executor {
                 inspector.cmd_check_inode(ino)
             }
             (cmd, _) => {
-                println!("Unsupported command: {}", cmd);
+                println!("Unsupported command: {cmd}");
                 {
                     Self::usage();
                     return Err(ExecuteError::IllegalCommand);
@@ -764,7 +761,7 @@ impl Prompt {
                 Err(ExecuteError::HelpCommand) => continue,
                 Err(ExecuteError::ArgumentParse) => continue,
                 Err(ExecuteError::ExecError(e)) => {
-                    println!("Failed to execute command, {:?}", e);
+                    println!("Failed to execute command, {e:?}");
                     continue;
                 }
                 Ok(Some(o)) => {

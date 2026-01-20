@@ -395,7 +395,7 @@ pub fn create_virtiofs_daemon(
         Arc::new(RwLock::new(VhostUserFsBackendHandler::new(vfs.clone())?)),
         GuestMemoryAtomic::new(GuestMemoryMmap::new()),
     )
-    .map_err(|e| Error::VhostUser(format!("{:?}", e)))?;
+    .map_err(|e| Error::VhostUser(format!("{e:?}")))?;
     let (trigger, events_rx) = channel::<DaemonStateMachineInput>();
     let (result_sender, result_receiver) = channel::<Result<()>>();
     let service = VirtioFsService::new(vfs);

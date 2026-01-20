@@ -74,15 +74,14 @@ impl ConfigV2 {
         let content = format!(
             r#"
         version = 2
-        id = "{}"
+        id = "{id}"
         backend.type = "localfs"
-        backend.localfs.dir = "{}"
+        backend.localfs.dir = "{dir}"
         cache.type = "filecache"
         cache.compressed = false
         cache.validate = false
-        cache.filecache.work_dir = "{}"
+        cache.filecache.work_dir = "{dir}"
         "#,
-            id, dir, dir
         );
 
         Self::from_str(&content)
@@ -1261,7 +1260,7 @@ impl TryFrom<&BackendConfig> for BackendConfigV2 {
             v => {
                 return Err(Error::new(
                     ErrorKind::InvalidInput,
-                    format!("unsupported backend type '{}'", v),
+                    format!("unsupported backend type '{v}'"),
                 ))
             }
         }
@@ -1327,7 +1326,7 @@ impl TryFrom<&CacheConfig> for CacheConfigV2 {
             t => {
                 return Err(Error::new(
                     ErrorKind::InvalidInput,
-                    format!("unsupported cache type '{}'", t),
+                    format!("unsupported cache type '{t}'"),
                 ))
             }
         }

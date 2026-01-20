@@ -335,7 +335,7 @@ impl Default for RafsSuperFlags {
 
 impl Display for RafsSuperFlags {
     fn fmt(&self, f: &mut Formatter) -> FmtResult {
-        write!(f, "{:?}", self)?;
+        write!(f, "{self:?}")?;
         Ok(())
     }
 }

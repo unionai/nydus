@@ -498,7 +498,7 @@ mod tests {
     fn test_chunk_on_disk_validate() {
         let mut ctx = BlobCompressionContext::default();
         let mut chunk = BlobChunkInfoV2Ondisk::default();
-        println!("{}", chunk);
+        println!("{chunk}");
 
         chunk.set_compressed_offset(0x10);
         chunk.set_compressed_size(0x20);

@@ -1997,9 +1997,7 @@ mod cached_tests {
             let curr_name = &root_dir.i_child[i].i_name;
             assert!(
                 prev_name <= curr_name,
-                "Children not sorted: {:?} > {:?}",
-                prev_name,
-                curr_name
+                "Children not sorted: {prev_name:?} > {curr_name:?}"
             );
         }
 

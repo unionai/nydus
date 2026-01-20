@@ -522,7 +522,7 @@ impl NydusDaemon for FusedevDaemon {
         for _ in 0..self.threads_cnt {
             let waker = self.waker.clone();
             self.kick_one_server(waker)
-                .map_err(|e| NydusError::StartService(format!("{}", e)))?;
+                .map_err(|e| NydusError::StartService(format!("{e}")))?;
         }
 
         Ok(())

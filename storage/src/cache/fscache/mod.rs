@@ -277,7 +277,7 @@ impl FileCacheEntry {
         };
 
         let chunk_map = Arc::new(BlobStateMap::from(IndexedChunkMap::new(
-            &format!("{}{}", blob_file_path, BLOB_DATA_FILE_SUFFIX),
+            &format!("{blob_file_path}{BLOB_DATA_FILE_SUFFIX}"),
             blob_info.chunk_count(),
             false,
         )?));

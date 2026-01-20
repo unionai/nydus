@@ -93,7 +93,7 @@ pub(crate) fn error_response(error: HttpError, status: StatusCode) -> Response {
     let mut response = Response::new(Version::Http11, status);
     let err_msg = ErrorMessage {
         code: "UNDEFINED".to_string(),
-        message: format!("{:?}", error),
+        message: format!("{error:?}"),
     };
     response.set_body(Body::new(err_msg));
     response
