@@ -219,9 +219,7 @@ pub fn validate_threads_configuration<V: AsRef<str>>(v: V) -> std::result::Resul
         if t > 0 && t <= 1024 {
             Ok(t)
         } else {
-            Err(format!(
-                "invalid thread number {t}, valid range: [1-1024]"
-            ))
+            Err(format!("invalid thread number {t}, valid range: [1-1024]"))
         }
     } else {
         Err(format!(
