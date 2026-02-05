@@ -79,6 +79,33 @@ impl FileMapState {
         size: usize,
         writable: bool,
     ) -> Result<Self> {
+        let base = Self::map(file.as_raw_fd(), offset, size, writable, 0)?;
+        Ok(Self {
+            fd: file.into_raw_fd(),
+            writable,
+            base,
+            size,
+        })
+    }
+
+    /// Map a zero-filled, writable region that no file backs.
+    pub fn anonymous(offset: libc::off_t, size: usize) -> Result<Self> {
+        let base = Self::map(-1, offset, size, true, libc::MAP_ANONYMOUS)?;
+        Ok(Self {
+            fd: -1,
+            writable: true,
+            base,
+            size,
+        })
+    }
+
+    fn map(
+        fd: RawFd,
+        offset: libc::off_t,
+        size: usize,
+        writable: bool,
+        flags: libc::c_int,
+    ) -> Result<*const u8> {
         if size == 0 || size > isize::MAX as usize {
             return Err(einval!("invalid mmap size"));
         }
@@ -92,8 +119,8 @@ impl FileMapState {
                 std::ptr::null_mut(),
                 size,
                 prot,
-                libc::MAP_NORESERVE | libc::MAP_SHARED,
-                file.as_raw_fd(),
+                libc::MAP_NORESERVE | libc::MAP_SHARED | flags,
+                fd,
                 offset,
             )
         } as *const u8;
@@ -106,12 +133,7 @@ impl FileMapState {
                 "failed to memory map file region into current process"
             ));
         }
-        Ok(Self {
-            fd: file.into_raw_fd(),
-            writable,
-            base,
-            size,
-        })
+        Ok(base)
     }
 
     /// Get size of mapped region.
