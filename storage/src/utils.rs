@@ -356,6 +356,16 @@ impl AlignedBuf {
         self.pages.len() * 4096
     }
 
+    /// Pointer to the whole allocation, valid for `capacity()` bytes rather than `len()`.
+    pub fn as_ptr(&self) -> *const u8 {
+        self.pages.as_ptr().cast()
+    }
+
+    /// Mutable pointer to the whole allocation, valid for `capacity()` bytes rather than `len()`.
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.pages.as_mut_ptr().cast()
+    }
+
     pub fn as_slice(&self) -> &[u8] {
         self
     }
