@@ -2324,4 +2324,216 @@ mod tests {
             other => panic!("expected Unsupported, got: {:?}", other),
         }
     }
+
+    /// A registry and its token server, which hands out bearer tokens to any client and records
+    /// the Authorization header of every token request.
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct MockRegistry {
+        valid_tokens: std::collections::HashSet<String>,
+        token_request_auth: Vec<String>,
+    }
+
+    fn start_mock_registry() -> (String, Arc<Mutex<MockRegistry>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let mock = Arc::new(Mutex::new(MockRegistry::default()));
+        let (server_addr, server_mock) = (addr.clone(), mock.clone());
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let mut reader = BufReader::new(stream);
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).is_err() {
+                    continue;
+                }
+                let path = request_line.split(' ').nth(1).unwrap_or("").to_string();
+                let (mut auth, mut content_length) = (String::new(), 0);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.trim_end().split_once(':') {
+                        match name.to_ascii_lowercase().as_str() {
+                            "authorization" => auth = value.trim().to_string(),
+                            "content-length" => content_length = value.trim().parse().unwrap(),
+                            _ => {}
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                let _ = reader.read_exact(&mut body);
+
+                let mut mock = server_mock.lock().unwrap();
+                let response = if path.starts_with("/token") {
+                    mock.token_request_auth.push(auth);
+                    let token = format!("fake-token-{}", mock.token_request_auth.len());
+                    mock.valid_tokens.insert(token.clone());
+                    let body = format!(r#"{{"token":"{token}","expires_in":3600}}"#);
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if auth
+                    .strip_prefix("Bearer ")
+                    .is_some_and(|t| mock.valid_tokens.contains(t))
+                {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\nfake-blob-data!!"
+                        .to_string()
+                } else {
+                    format!(
+                        "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"http://{server_addr}/token\",service=\"fake-registry\",scope=\"repository:test:pull\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                };
+                drop(mock);
+                let _ = reader.get_mut().write_all(response.as_bytes());
+            }
+        });
+        (addr, mock)
+    }
+
+    // base64 of "old-user:old-password" and "new-user:new-password"
+    const OLD_AUTH: &str = "b2xkLXVzZXI6b2xkLXBhc3N3b3Jk";
+    const NEW_AUTH: &str = "bmV3LXVzZXI6bmV3LXBhc3N3b3Jk";
+
+    fn token_request_auth(mock: &Mutex<MockRegistry>) -> Vec<String> {
+        mock.lock().unwrap().token_request_auth.clone()
+    }
+
+    fn wait_for_token_requests(mock: &Mutex<MockRegistry>, count: usize) -> Vec<String> {
+        // The refresh thread polls every REGISTRY_CONFIG_POLL_INTERVAL seconds.
+        for _ in 0..(REGISTRY_CONFIG_POLL_INTERVAL * 30) {
+            let auth = token_request_auth(mock);
+            if auth.len() >= count {
+                return auth;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        panic!(
+            "expected {count} token requests, got {:?}",
+            token_request_auth(mock)
+        );
+    }
+
+    fn read_blob(reader: &dyn BlobReader) {
+        let mut buf = [0u8; 16];
+        assert_eq!(reader.read(&mut buf, 0).unwrap(), 16);
+        assert_eq!(&buf, b"fake-blob-data!!");
+    }
+
+    #[test]
+    fn test_token_fetch_after_401_sends_updated_registry_auth() {
+        let id = "/test-token-fetch-after-401";
+        let (addr, mock) = start_mock_registry();
+        let config = RegistryConfig {
+            scheme: "http".to_string(),
+            host: addr.clone(),
+            repo: "test".to_string(),
+            retry_limit: 0,
+            ..Default::default()
+        };
+        let con_config: ConnectionConfig = config.clone().into();
+        let request = request::Request::new(
+            Connection::new(&con_config).unwrap(),
+            con_config.proxy.clone(),
+            false,
+            id,
+        );
+        // A state without the refresh thread, so that only the reads below fetch tokens.
+        let state = Arc::new(RegistryState {
+            id: id.to_string(),
+            scheme: Scheme::new(false),
+            host: addr,
+            repo: "test".to_string(),
+            retry_limit: 0,
+            skip_verify: false,
+            blob_url_scheme: String::new(),
+            blob_redirected_host: String::new(),
+            cached_auth_using_http_get: Default::default(),
+            cached_auth: Default::default(),
+            cached_config_auth: Cache::new(OLD_AUTH.to_string()),
+            cached_redirect: Default::default(),
+            token_refresh_at: ArcSwapOption::new(None),
+            cached_bearer_auth: ArcSwapOption::new(None),
+        });
+        state.set_config_auth(Some(OLD_AUTH.to_string()));
+        let reader = RegistryReader {
+            blob_id: "fake-blob".to_string(),
+            request: request.clone(),
+            state,
+            metrics: BackendMetrics::new(id, "registry"),
+            first: First::new(),
+        };
+
+        read_blob(&reader);
+        assert_eq!(token_request_auth(&mock), [format!("Basic {OLD_AUTH}")]);
+
+        // As PUT /api/v1/config does. The cached token is still valid, so reads keep using it.
+        nydus_utils::config::set(
+            id,
+            &nydus_utils::config::Keys::RegistryAuth,
+            NEW_AUTH.to_string(),
+        );
+        read_blob(&reader);
+        read_blob(&reader);
+        assert_eq!(token_request_auth(&mock).len(), 1);
+
+        // Once the token expires, the token fetch after the 401 sends the new credential.
+        mock.lock().unwrap().valid_tokens.clear();
+        read_blob(&reader);
+        assert_eq!(
+            token_request_auth(&mock),
+            [format!("Basic {OLD_AUTH}"), format!("Basic {NEW_AUTH}")]
+        );
+
+        request.shutdown();
+        reader.metrics.release().unwrap();
+        nydus_utils::config::remove(id, &nydus_utils::config::Keys::RegistryAuth);
+    }
+
+    #[test]
+    fn test_refresh_thread_token_fetch_sends_updated_registry_auth() {
+        let id = "/test-refresh-thread-token-fetch";
+        let (addr, mock) = start_mock_registry();
+        let config = RegistryConfig {
+            scheme: "http".to_string(),
+            host: addr,
+            repo: "test".to_string(),
+            auth: Some(OLD_AUTH.to_string()),
+            retry_limit: 0,
+            ..Default::default()
+        };
+        let registry = Registry::new(&config, Some(id)).unwrap();
+        let reader = registry.get_reader("fake-blob").unwrap();
+
+        read_blob(reader.as_ref());
+        assert_eq!(token_request_auth(&mock), [format!("Basic {OLD_AUTH}")]);
+
+        // As PUT /api/v1/config does. The refresh thread notices and fetches a token with the new
+        // credential, without a read.
+        nydus_utils::config::set(
+            id,
+            &nydus_utils::config::Keys::RegistryAuth,
+            NEW_AUTH.to_string(),
+        );
+        let auth = wait_for_token_requests(&mock, 2);
+        assert_eq!(auth[1], format!("Basic {NEW_AUTH}"));
+
+        // The refresh before the token expires also sends the new credential.
+        registry.state.token_refresh_at.store(Some(Arc::new(0)));
+        let auth = wait_for_token_requests(&mock, 3);
+        assert_eq!(auth[2], format!("Basic {NEW_AUTH}"));
+
+        // Reads use the refreshed token.
+        read_blob(reader.as_ref());
+        assert_eq!(token_request_auth(&mock).len(), 3);
+
+        registry.shutdown();
+        nydus_utils::config::remove(id, &nydus_utils::config::Keys::RegistryAuth);
+    }
 }
