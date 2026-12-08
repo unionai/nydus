@@ -84,18 +84,18 @@ impl Slot {
     ///
     /// A prefetch owner gets `SINGLE_INFLIGHT_WAIT_TIMEOUT`. Any other owner is a read that may be
     /// waiting out a backoff or a host's hold after a 429, so the wait goes on, in steps of
-    /// `SINGLE_INFLIGHT_WAIT_TIMEOUT`, while the chunk is in flight, up to `max_wait` in all.
-    /// Fetching the chunk instead would only send another request to a host that is rate
-    /// limiting. Once the daemon stops its reads, the wait ends within a step.
-    fn wait_for_inflight(&self, max_wait: Duration) -> StorageResult<Status> {
+    /// `SINGLE_INFLIGHT_WAIT_TIMEOUT`, while the chunk is in flight, until `deadline`: the
+    /// caller's, which holds across the owners it waits for. Fetching the chunk instead would only
+    /// send another request to a host that is rate limiting. Once the daemon stops its reads, the
+    /// wait ends within a step.
+    fn wait_for_inflight(&self, deadline: Instant) -> StorageResult<Status> {
         let step = Duration::from_millis(SINGLE_INFLIGHT_WAIT_TIMEOUT);
         let start = Instant::now();
-        let deadline = start
-            + if self.prefetch {
-                step
-            } else {
-                max_wait.max(step)
-            };
+        let deadline = if self.prefetch {
+            deadline.min(start + step)
+        } else {
+            deadline
+        };
         let mut state = self.state.lock().unwrap();
 
         while *state == Status::Inflight {
@@ -138,6 +138,15 @@ pub struct BlobStateMap<C, I> {
 }
 
 impl<C, I> BlobStateMap<C, I> {
+    /// The deadline of a caller that starts waiting for in-flight chunks now: it holds for all
+    /// the owners the caller waits for.
+    fn inflight_deadline(&self) -> Instant {
+        Instant::now()
+            + self
+                .max_inflight_wait
+                .max(Duration::from_millis(SINGLE_INFLIGHT_WAIT_TIMEOUT))
+    }
+
     /// Sets the longest wait for a chunk that a read, not a prefetch, has in flight: the longest
     /// the backend's read can take. It is `SINGLE_INFLIGHT_WAIT_TIMEOUT` by default.
     pub fn with_max_inflight_wait(mut self, max_wait: Duration) -> Self {
@@ -183,40 +192,39 @@ where
         &self,
         chunk: &dyn BlobChunkInfo,
     ) -> StorageResult<Option<u64>> {
-        if self.c.is_ready(chunk).map_err(StorageError::CacheIndex)? {
-            return Ok(None);
-        }
-
         let index = C::get_index(chunk);
-        let mut guard = self.inflight_tracer.lock().unwrap();
-
-        if let Some(i) = guard.get(&index).cloned() {
-            drop(guard);
-            let result = i.wait_for_inflight(self.max_inflight_wait);
-            if let Err(StorageError::Timeout) = result {
-                warn!(
-                    "Waiting for backend IO expires. chunk index {}, compressed offset {}",
-                    index,
-                    chunk.compressed_offset()
-                );
-
-                Err(StorageError::Timeout)
-            } else {
-                // Check if the chunk is ready in local cache again. It should be READY
-                // since wait_for_inflight must return OK in this branch by one more check.
-                self.check_ready_and_mark_pending_id(chunk)
+        // One deadline for this caller, however many owners it waits for: an owner that fails
+        // releases the chunk, and another waiter may mark it before this one.
+        let deadline = self.inflight_deadline();
+        loop {
+            if self.c.is_ready(chunk).map_err(StorageError::CacheIndex)? {
+                return Ok(None);
             }
-        } else {
+
+            let mut guard = self.inflight_tracer.lock().unwrap();
+            if let Some(i) = guard.get(&index).cloned() {
+                drop(guard);
+                if let Err(StorageError::Timeout) = i.wait_for_inflight(deadline) {
+                    warn!(
+                        "Waiting for backend IO expires. chunk index {}, compressed offset {}",
+                        index,
+                        chunk.compressed_offset()
+                    );
+                    return Err(StorageError::Timeout);
+                }
+                // The owner finished: check again whether the chunk is ready.
+                continue;
+            }
+
             // Double check to close the window where prior slot was just removed after backend IO
             // returned.
             if self.c.is_ready(chunk).map_err(StorageError::CacheIndex)? {
-                Ok(None)
-            } else {
-                let slot = Arc::new(Slot::new());
-                let id = slot.id;
-                guard.insert(index, slot);
-                Ok(Some(id))
+                return Ok(None);
             }
+            let slot = Arc::new(Slot::new());
+            let id = slot.id;
+            guard.insert(index, slot);
+            return Ok(Some(id));
         }
     }
 
@@ -333,11 +341,12 @@ impl RangeMap for BlobStateMap<IndexedChunkMap, u32> {
             return Ok(true);
         }
 
+        let deadline = self.inflight_deadline();
         let mut guard = self.inflight_tracer.lock().unwrap();
         for index in start..end {
             if let Some(i) = guard.get(&index).cloned() {
                 drop(guard);
-                let result = i.wait_for_inflight(self.max_inflight_wait);
+                let result = i.wait_for_inflight(deadline);
                 if let Err(StorageError::Timeout) = result {
                     warn!(
                         "Waiting for range backend IO expires. chunk index {}. range[{}, {}]",
@@ -429,12 +438,13 @@ impl RangeMap for BlobStateMap<BlobRangeMap, u64> {
         }
 
         let (start_index, end_index) = self.c.get_range(start, count)?;
+        let deadline = self.inflight_deadline();
         let mut guard = self.inflight_tracer.lock().unwrap();
         for index in start_index..end_index {
             let idx = (index as u64) << self.c.shift;
             if let Some(i) = guard.get(&idx).cloned() {
                 drop(guard);
-                let result = i.wait_for_inflight(self.max_inflight_wait);
+                let result = i.wait_for_inflight(deadline);
                 if let Err(StorageError::Timeout) = result {
                     warn!(
                         "Waiting for range backend IO expires. chunk index {}. range[{}, {}]",
@@ -935,6 +945,47 @@ pub(crate) mod tests {
         let waited = start.elapsed();
         owner.join().unwrap();
         (waited, result)
+    }
+
+    #[test]
+    fn test_waiter_keeps_one_deadline_across_owners() {
+        let tmp_file = TempFile::new().unwrap();
+        let map = Arc::new(
+            BlobStateMap::from(
+                IndexedChunkMap::new(tmp_file.as_path().to_str().unwrap(), 10, true).unwrap(),
+            )
+            .with_max_inflight_wait(Duration::from_secs(3)),
+        );
+        let (marked, wait_marked) = std::sync::mpsc::channel();
+        let owner_map = map.clone();
+        let owners = thread::spawn(move || {
+            assert!(!owner_map
+                .check_ready_and_mark_pending(chunk(0).as_ref())
+                .unwrap());
+            marked.send(()).unwrap();
+            thread::sleep(Duration::from_millis(1500));
+            // The first owner fails, and another read marks the chunk before the waiter does.
+            {
+                let mut guard = owner_map.inflight_tracer.lock().unwrap();
+                let first = guard.remove(&0).unwrap();
+                guard.insert(0, Arc::new(Slot::new()));
+                first.done();
+            }
+            thread::sleep(Duration::from_secs(3));
+            owner_map.clear_pending(chunk(0).as_ref());
+        });
+        wait_marked.recv().unwrap();
+
+        let start = Instant::now();
+        let result = map.check_ready_and_mark_pending(chunk(0).as_ref());
+        let waited = start.elapsed();
+        owners.join().unwrap();
+        // The waiter gives up 3 s after it started, not 3 s after the second owner did.
+        assert!(matches!(result, Err(StorageError::Timeout)), "{result:?}");
+        assert!(
+            waited >= Duration::from_millis(2900) && waited < Duration::from_millis(3800),
+            "{waited:?}"
+        );
     }
 
     #[test]
