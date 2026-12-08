@@ -1233,22 +1233,23 @@ impl FileCacheEntry {
         self.dispatch_claimed_range(req, cursor, state, &mut claimed)
             .inspect_err(|_e| {
                 // Release the chunks this read marked pending and didn't fill, so the next
-                // reader of one fetches it instead of waiting for a read that is over.
-                for chunk in claimed {
-                    if !matches!(self.chunk_map.is_ready(chunk.as_ref()), Ok(true)) {
-                        self.chunk_map.clear_pending(chunk.as_ref());
-                    }
+                // reader of one fetches it instead of waiting for a read that is over. A chunk
+                // the failed region already released may be pending again for another reader,
+                // so release only the marks this read made.
+                for (chunk, id) in claimed {
+                    self.chunk_map.clear_pending_id(chunk.as_ref(), id);
                 }
             })
     }
 
-    // Reads `req`, adding each chunk it marks pending to `claimed`.
+    // Reads `req`, adding each chunk it marks pending, with the id of its mark, to `claimed`, and
+    // removing the chunks of each region it has read: that read filled them or handed them on.
     fn dispatch_claimed_range(
         &self,
         req: &BlobIoRange,
         cursor: &mut MemSliceCursor,
         state: &mut FileIoMergeState,
-        claimed: &mut Vec<Arc<dyn BlobChunkInfo>>,
+        claimed: &mut Vec<(Arc<dyn BlobChunkInfo>, u64)>,
     ) -> Result<usize> {
         let mut total_read: usize = 0;
 
@@ -1259,7 +1260,9 @@ impl FileCacheEntry {
             let mut is_ready = match self.chunk_map.check_ready_and_mark_pending(chunk.as_ref()) {
                 Ok(true) => true,
                 Ok(false) => {
-                    claimed.push(chunk.clone());
+                    if let Some(id) = self.chunk_map.pending_id(chunk.as_ref()) {
+                        claimed.push((chunk.clone(), id));
+                    }
                     false
                 }
                 // Retry if waiting for inflight IO timeouts. The chunk stays marked pending by
@@ -1352,7 +1355,8 @@ impl FileCacheEntry {
                 CacheFast => self.dispatch_cache_fast(cursor, r)?,
                 CacheSlow => self.dispatch_cache_slow(cursor, r)?,
                 Backend => self.dispatch_backend(cursor, r)?,
-            }
+            };
+            claimed.retain(|(c, _)| !r.chunks.iter().any(|rc| rc.id() == c.id()));
         }
 
         Ok(total_read)

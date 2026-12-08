@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::fmt::Display;
 use std::hash::Hash;
 use std::io::Result;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -47,7 +48,11 @@ impl Drop for PrefetchOwner {
     }
 }
 
+/// Numbers the pending marks, so each slot has an id no later slot reuses.
+static NEXT_SLOT_ID: AtomicU64 = AtomicU64::new(0);
+
 struct Slot {
+    id: u64,
     state: Mutex<Status>,
     condvar: Condvar,
     /// Whether a prefetch owns the in-flight chunk.
@@ -57,6 +62,7 @@ struct Slot {
 impl Slot {
     fn new() -> Self {
         Slot {
+            id: NEXT_SLOT_ID.fetch_add(1, Ordering::Relaxed),
             state: Mutex::new(Status::Inflight),
             condvar: Condvar::new(),
             prefetch: PREFETCHING.with(|p| p.get()),
@@ -215,6 +221,25 @@ where
         let mut guard = self.inflight_tracer.lock().unwrap();
         if let Some(i) = guard.remove(&index) {
             i.done();
+        }
+    }
+
+    fn pending_id(&self, chunk: &dyn BlobChunkInfo) -> Option<u64> {
+        let index = C::get_index(chunk);
+        self.inflight_tracer
+            .lock()
+            .unwrap()
+            .get(&index)
+            .map(|s| s.id)
+    }
+
+    fn clear_pending_id(&self, chunk: &dyn BlobChunkInfo, id: u64) {
+        let index = C::get_index(chunk);
+        let mut guard = self.inflight_tracer.lock().unwrap();
+        if guard.get(&index).is_some_and(|s| s.id == id) {
+            if let Some(i) = guard.remove(&index) {
+                i.done();
+            }
         }
     }
 
@@ -934,6 +959,30 @@ pub(crate) mod tests {
             waited >= Duration::from_millis(2500) && waited < Duration::from_millis(3500),
             "{waited:?}"
         );
+    }
+
+    #[test]
+    fn test_clear_pending_id_leaves_a_later_mark() {
+        let tmp_file = TempFile::new().unwrap();
+        let map = BlobStateMap::from(
+            IndexedChunkMap::new(tmp_file.as_path().to_str().unwrap(), 1, true).unwrap(),
+        );
+        let chunk = MockChunkInfo::new();
+
+        assert!(!map.check_ready_and_mark_pending(&chunk).unwrap());
+        let first = map.pending_id(&chunk).unwrap();
+        // The first read's mark is released, and a second read marks the chunk pending.
+        map.clear_pending(&chunk);
+        assert!(!map.check_ready_and_mark_pending(&chunk).unwrap());
+        let second = map.pending_id(&chunk).unwrap();
+        assert_ne!(first, second);
+
+        // Releasing the first mark again leaves the second read's mark.
+        map.clear_pending_id(&chunk, first);
+        assert!(map.is_pending(&chunk).unwrap());
+        map.clear_pending_id(&chunk, second);
+        assert!(!map.is_pending(&chunk).unwrap());
+        assert_eq!(map.pending_id(&chunk), None);
     }
 
     #[test]

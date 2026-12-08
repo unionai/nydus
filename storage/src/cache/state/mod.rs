@@ -92,6 +92,15 @@ pub trait ChunkMap: Any + Send + Sync {
         panic!("no support of clear_pending()");
     }
 
+    /// Get the id of the chunk's pending mark, or None if the chunk isn't pending.
+    fn pending_id(&self, _chunk: &dyn BlobChunkInfo) -> Option<u64> {
+        None
+    }
+
+    /// Clear the pending state of the chunk if `id` still names its pending mark, and leave a mark
+    /// that another reader made since alone.
+    fn clear_pending_id(&self, _chunk: &dyn BlobChunkInfo, _id: u64) {}
+
     /// Check whether the implementation supports state persistence.
     fn is_persist(&self) -> bool {
         false
