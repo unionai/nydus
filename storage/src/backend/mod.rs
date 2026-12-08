@@ -719,13 +719,23 @@ pub trait BlobReader: Send + Sync {
 
     /// Read as much as possible data into buffer.
     fn read_all(&self, buf: &mut [u8], offset: u64) -> BackendResult<usize> {
+        self.read_all_with_policy(buf, offset, self.retry_policy())
+    }
+
+    /// Like `read_all()`, but retries as `policy` describes.
+    fn read_all_with_policy(
+        &self,
+        buf: &mut [u8],
+        offset: u64,
+        policy: RetryPolicy,
+    ) -> BackendResult<usize> {
         let mut off = 0usize;
         let mut left = buf.len();
 
         while left > 0 {
             let mut ctx = BackendContext::default();
             let current_off = off;
-            let cnt = retry_op(self.metrics(), &mut ctx, left, self.retry_policy(), |ctx| {
+            let cnt = retry_op(self.metrics(), &mut ctx, left, policy, |ctx| {
                 self.try_read_ctx(
                     &mut buf[current_off..],
                     offset + current_off as u64,

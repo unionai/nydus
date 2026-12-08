@@ -357,8 +357,18 @@ jitter of up to a quarter of the wait and at most 250 ms. A prefetch doesn't
 wait: it fails with `HostHeld`, leaving the quota to on-demand reads.
 
 With `retry_limit` 8, the backoff sleeps of a read add up to at most 91.5 s.
-When every attempt gets a 429 with `Retry-After` of 60 s or more, a read waits
-at most 9 x 60.25 s.
+`RetryPolicy::max_read_time()` bounds a whole read: its backoffs, plus for each
+attempt the longest hold (60.25 s) and the request timeout, 678.75 s with the
+default 5 s timeout. An attempt that also fetches a token or follows a redirect
+sends more than one request and can take longer.
+
+Blob metadata is read with `read_all()` and the backend's policy, with at
+least 3 retries, and isn't retried again on top of that.
+
+A read waiting for a chunk that another read has in flight waits up to
+`max_read_time()` before fetching the chunk itself, so it doesn't send a second
+request to a held host. A chunk a prefetch has in flight is waited for 2 s, as
+before.
 
 Backend metrics count 429s (`read_rate_limited`) and hold waits
 (`read_hold_waits`, `read_hold_wait_millis_total`).

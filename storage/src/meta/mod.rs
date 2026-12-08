@@ -77,6 +77,9 @@ const BLOB_DIGEST_FILE_SUFFIX: &str = "blob.digest";
 /// File suffix for blob ToC.
 const BLOB_TOC_FILE_SUFFIX: &str = "blob.toc";
 
+/// Fewest retries a read of blob metadata gets, whatever the backend's `retry_limit`.
+const BLOB_METADATA_MIN_RETRIES: u8 = 3;
+
 /// On disk format for blob compression context table header.
 ///
 /// Blob compression context table contains compression information for all chunks in the blob.
@@ -748,34 +751,19 @@ impl BlobCompressionContextInfo {
         let expected_raw_size = (compressed_size + BLOB_CCT_HEADER_SIZE) as usize;
         let mut raw_data = alloc_buf(expected_raw_size);
 
-        let read_size = (|| {
-            // The maximum retry times
-            let mut retry_count = 3;
-
-            loop {
-                match reader.read_all(&mut raw_data, blob_info.meta_ci_offset()) {
-                    Ok(size) => return Ok(size),
-                    Err(e) => {
-                        // Handle BackendError, retry a maximum of three times.
-                        if retry_count > 0 {
-                            warn!(
-                                "failed to read metadata for blob {} from backend, {}, retry read metadata",
-                                blob_info.blob_id(),
-                                e
-                            );
-                            retry_count -= 1;
-                            continue;
-                        }
-
-                        return Err(eio!(format!(
-                            "failed to read metadata for blob {} from backend, {}",
-                            blob_info.blob_id(),
-                            e
-                        )));
-                    }
-                }
-            }
-        })()?;
+        // read_all() retries what a retry can fix, with backoff. Give it at least the retries this
+        // load used to make itself, so a backend with a lower retry_limit keeps them.
+        let mut policy = reader.retry_policy();
+        policy.retry_limit = policy.retry_limit.max(BLOB_METADATA_MIN_RETRIES);
+        let read_size = reader
+            .read_all_with_policy(&mut raw_data, blob_info.meta_ci_offset(), policy)
+            .map_err(|e| {
+                eio!(format!(
+                    "failed to read metadata for blob {} from backend, {}",
+                    blob_info.blob_id(),
+                    e
+                ))
+            })?;
 
         if read_size != expected_raw_size {
             return Err(eio!(format!(
@@ -2084,6 +2072,92 @@ pub(crate) mod tests {
         fn metrics(&self) -> &BackendMetrics {
             &self.metrics
         }
+    }
+
+    /// A reader whose reads all fail with `error()`, and which counts them.
+    struct FailingReader {
+        metrics: Arc<BackendMetrics>,
+        retry_limit: u8,
+        error: fn() -> crate::backend::BackendError,
+        attempts: std::sync::atomic::AtomicUsize,
+    }
+
+    impl BlobReader for FailingReader {
+        fn blob_size(&self) -> BackendResult<u64> {
+            Ok(0)
+        }
+
+        fn try_read(&self, _buf: &mut [u8], _offset: u64) -> BackendResult<usize> {
+            self.attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err((self.error)())
+        }
+
+        fn metrics(&self) -> &BackendMetrics {
+            &self.metrics
+        }
+
+        fn retry_policy(&self) -> crate::backend::RetryPolicy {
+            crate::backend::RetryPolicy {
+                retry_limit: self.retry_limit,
+                backoff_base: std::time::Duration::from_millis(1),
+                backoff_cap: std::time::Duration::from_millis(4),
+                request_timeout: std::time::Duration::ZERO,
+            }
+        }
+    }
+
+    /// Loads blob metadata from a reader whose reads fail, and returns how many reads it made.
+    fn metadata_load_attempts(
+        id: &str,
+        retry_limit: u8,
+        error: fn() -> crate::backend::BackendError,
+    ) -> usize {
+        let file = vmm_sys_util::tempfile::TempFile::new().unwrap();
+        let mut blob_info = BlobInfo::new(
+            0,
+            "blob".to_string(),
+            0x1000,
+            0x1000,
+            RAFS_DEFAULT_CHUNK_SIZE as u32,
+            1,
+            BlobFeatures::empty(),
+        );
+        blob_info.set_blob_meta_info(0, 0x100, 0x100, compress::Algorithm::None as u32);
+        let reader = Arc::new(FailingReader {
+            metrics: BackendMetrics::new(id, "test"),
+            retry_limit,
+            error,
+            attempts: Default::default(),
+        });
+        let dyn_reader: Arc<dyn BlobReader> = reader.clone();
+        assert!(
+            BlobCompressionContextInfo::read_metadata(&blob_info, &dyn_reader, file.as_file())
+                .is_err()
+        );
+        reader.metrics.release().unwrap();
+        reader.attempts.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    fn metadata_load_retries_only_through_read_all() {
+        let transient = || crate::backend::BackendError::Unsupported("transient".to_string());
+        // A backend's retry_limit, and at least BLOB_METADATA_MIN_RETRIES; no retries on top.
+        assert_eq!(metadata_load_attempts("meta-retry-8", 8, transient), 9);
+        assert_eq!(metadata_load_attempts("meta-retry-0", 0, transient), 4);
+    }
+
+    #[cfg(feature = "backend-registry")]
+    #[test]
+    fn metadata_load_does_not_retry_fail_fast_errors() {
+        let disconnected = || {
+            crate::backend::BackendError::Registry(
+                crate::backend::registry::RegistryError::Request(
+                    crate::backend::connection::ConnectionError::Disconnected,
+                ),
+            )
+        };
+        assert_eq!(metadata_load_attempts("meta-fail-fast", 8, disconnected), 1);
     }
 
     #[test]
