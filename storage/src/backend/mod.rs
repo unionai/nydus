@@ -17,7 +17,7 @@
 use std::fmt;
 use std::io::Read;
 use std::thread::sleep;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 use std::{sync::Arc, time::Duration};
 
 use fuse_backend_rs::file_buf::FileVolatileSlice;
@@ -55,6 +55,7 @@ pub mod s3;
     feature = "backend-http-proxy",
 ))]
 pub mod hickory;
+pub mod hold;
 pub mod pauser;
 #[cfg(feature = "backend-dragonfly-proxy")]
 pub mod proxy;
@@ -110,6 +111,8 @@ pub struct BackendContext {
     pub using_proxy_sdk: bool,
     /// Error message from the last failed attempt.
     pub error: Option<String>,
+    /// Time the current attempt waited for its host's hold after a 429.
+    pub hold_wait: Duration,
 }
 
 lazy_static::lazy_static! {
@@ -368,7 +371,7 @@ impl RetryPolicy {
 }
 
 /// A uniformly random duration in `[0, max]`.
-fn random_up_to(max: Duration) -> Duration {
+pub(crate) fn random_up_to(max: Duration) -> Duration {
     use rand::Rng;
     let nanos = u64::try_from(max.as_nanos()).unwrap_or(u64::MAX);
     Duration::from_nanos(rand::thread_rng().gen_range(0..=nanos))
@@ -413,8 +416,12 @@ where
 
     loop {
         context.using_proxy_sdk = false;
+        context.hold_wait = Duration::ZERO;
         let begin_time = metrics.begin();
         let ret = op(context);
+        if !context.hold_wait.is_zero() {
+            metrics.hold_waited(context.hold_wait);
+        }
 
         match ret {
             Ok(val) => {
@@ -452,16 +459,14 @@ where
                 }
                 metrics.end(&begin_time, data_len, true);
 
+                let class = err.classify();
+                if matches!(class, ErrorClass::RateLimited { .. }) {
+                    metrics.rate_limited();
+                }
                 let retry = if *via_proxy.get_or_insert(context.using_proxy) {
-                    retry_through_proxy(context, &err, is_prefetch, &mut proxy_retry_count)
+                    retry_through_proxy(context, &err, &class, is_prefetch, &mut proxy_retry_count)
                 } else {
-                    retry_direct(
-                        err.classify(),
-                        is_prefetch,
-                        policy,
-                        &mut retry_count,
-                        &mut retries,
-                    )
+                    retry_direct(class, is_prefetch, policy, &mut retry_count, &mut retries)
                 };
                 if !retry {
                     ERROR_HOLDER
@@ -481,6 +486,7 @@ where
 fn retry_through_proxy(
     context: &mut BackendContext,
     err: &BackendError,
+    class: &ErrorClass,
     is_prefetch: bool,
     retry_count: &mut u32,
 ) -> bool {
@@ -517,7 +523,7 @@ fn retry_through_proxy(
     //    connection fails every retry too: retrying it only holds the caller (and any lock it
     //    holds) through the QPS limiter's waits.
     let final_error =
-        proxy_forbidden || (proxy_limited && is_prefetch) || err.classify() == ErrorClass::FailFast;
+        proxy_forbidden || (proxy_limited && is_prefetch) || *class == ErrorClass::FailFast;
     if *retry_count == 0 || final_error {
         return false;
     }
@@ -554,8 +560,11 @@ fn retry_through_proxy(
 /// `retry_count` is the number of retries left, `retries` the number made.
 ///
 /// - A `FailFast` error is never retried.
-/// - An on-demand read is retried `RetryPolicy::retry_limit` times. Before retry `n` it waits
-///   for the 429's `Retry-After` if there is one, and otherwise `RetryPolicy::backoff(n)`.
+/// - A 429 holds the host that answered for its `Retry-After` if it has one, and otherwise for
+///   `RetryPolicy::backoff(n)`, `n` being the retries made. The next request to that host, from any
+///   read, waits for the hold to end.
+/// - An on-demand read is retried `RetryPolicy::retry_limit` times. After a 429 the retry waits
+///   for the hold; after another error it waits `RetryPolicy::backoff(n)`.
 /// - A prefetch read is retried once, after a random 100ms-1s.
 fn retry_direct(
     class: ErrorClass,
@@ -564,18 +573,32 @@ fn retry_direct(
     retry_count: &mut u32,
     retries: &mut u32,
 ) -> bool {
-    if class == ErrorClass::FailFast || *retry_count == 0 {
+    if class == ErrorClass::FailFast {
+        return false;
+    }
+    let backoff = policy.backoff(*retries);
+    let mut hold = None;
+    if let ErrorClass::RateLimited { host, retry_after } = &class {
+        let wait = retry_after.unwrap_or(backoff);
+        match host {
+            Some(host) => {
+                warn!("{} rate limited the read, holding it for {:?}", host, wait);
+                self::hold::HOST_HOLDS.hold(host, Instant::now() + wait);
+            }
+            None => hold = Some(wait),
+        }
+    }
+    if *retry_count == 0 {
         return false;
     }
     *retry_count -= 1;
 
     let wait = match class {
         _ if is_prefetch => random_duration(100, 1000),
-        ErrorClass::RateLimited {
-            retry_after: Some(retry_after),
-            ..
-        } => retry_after,
-        _ => policy.backoff(*retries),
+        // Request::call() waits for the host's hold before it sends the retry.
+        ErrorClass::RateLimited { host: Some(_), .. } => Duration::ZERO,
+        ErrorClass::RateLimited { .. } => hold.unwrap_or(backoff),
+        _ => backoff,
     };
     *retries += 1;
     warn!(

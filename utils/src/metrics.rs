@@ -626,6 +626,12 @@ pub struct BackendMetrics {
     read_count_block_size_dist: [BasicMetric; BLOCK_READ_SIZES_MAX],
     // Categorize metrics as per their latency and request size
     read_latency_sizes_dist: [[BasicMetric; READ_LATENCY_RANGE_MAX]; BLOCK_READ_SIZES_MAX],
+    // Cumulative count of read requests that got a 429
+    read_rate_limited: BasicMetric,
+    // Cumulative count of read requests that waited for their host's hold after a 429
+    read_hold_waits: BasicMetric,
+    // Cumulative time read requests waited for their host's hold, in unit of millisecond
+    read_hold_wait_millis_total: BasicMetric,
 }
 
 impl BackendMetrics {
@@ -678,6 +684,18 @@ impl BackendMetrics {
             self.read_count_block_size_dist[size_idx].inc();
             self.read_latency_sizes_dist[size_idx][lat_idx].inc();
         }
+    }
+
+    /// Count a read request that got a 429.
+    pub fn rate_limited(&self) {
+        self.read_rate_limited.inc();
+    }
+
+    /// Count a read request that waited `wait` for its host's hold after a 429.
+    pub fn hold_waited(&self, wait: Duration) {
+        self.read_hold_waits.inc();
+        self.read_hold_wait_millis_total
+            .add(saturating_duration_millis(&wait));
     }
 
     fn export_metrics(&self) -> IoStatsResult<String> {

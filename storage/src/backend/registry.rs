@@ -2677,12 +2677,14 @@ mod tests {
         http_response("401 Unauthorized", &[("WWW-Authenticate", &challenge)], "")
     }
 
-    /// Asserts that each wait between `times` is within the jitter bounds of `policy`'s backoff.
-    fn assert_backoff(times: &[std::time::Instant], policy: RetryPolicy) {
+    /// Asserts that each wait between `times` is within the jitter bounds of `policy`'s backoff,
+    /// and of a host hold's jitter if `held`.
+    fn assert_backoff(times: &[std::time::Instant], policy: RetryPolicy, held: bool) {
         for (n, pair) in times.windows(2).enumerate() {
             let (wait, max) = (pair[1] - pair[0], policy.max_backoff(n as u32));
+            let hold_jitter = if held { max / 4 } else { Duration::ZERO };
             assert!(
-                wait >= max / 2 && wait < max + Duration::from_millis(200),
+                wait >= max / 2 && wait < max + hold_jitter + Duration::from_millis(200),
                 "retry {n} waited {wait:?}, expected {:?} to {max:?}",
                 max / 2
             );
@@ -2824,7 +2826,7 @@ mod tests {
         assert_eq!(err.classify(), ErrorClass::Transient);
         let times = registry.request_times();
         assert_eq!(times.len(), 4);
-        assert_backoff(&times, reader.retry_policy());
+        assert_backoff(&times, reader.retry_policy(), false);
     }
 
     #[test]
@@ -2898,6 +2900,127 @@ mod tests {
             .map(|(t, _)| *t)
             .collect();
         assert_eq!(token_times.len(), 3);
-        assert_backoff(&token_times, reader.retry_policy());
+        assert_backoff(&token_times, reader.retry_policy(), true);
+    }
+
+    fn read_blob_16(reader: &RegistryReader) -> BackendResult<Vec<u8>> {
+        let mut buf = vec![0u8; 16];
+        reader.read(&mut buf, 0).map(|_| buf)
+    }
+
+    /// Answers 429 with `retry_after` to the requests in the first `window` after the first
+    /// request, and the blob to later ones.
+    fn rate_limited_for(
+        window: Duration,
+        retry_after: Option<&'static str>,
+    ) -> impl Fn(&ScriptedRequest) -> String {
+        let start = Mutex::new(None);
+        move |_| {
+            let start = *start
+                .lock()
+                .unwrap()
+                .get_or_insert_with(std::time::Instant::now);
+            if start.elapsed() < window {
+                too_many_requests(retry_after)
+            } else {
+                blob_ok()
+            }
+        }
+    }
+
+    fn metric(reader: &RegistryReader, name: &str) -> serde_json::Value {
+        serde_json::to_value(reader.metrics.as_ref()).unwrap()[name].clone()
+    }
+
+    #[test]
+    fn test_concurrent_reads_share_host_hold() {
+        let window = Duration::from_millis(1500);
+        let registry = ScriptedRegistry::start(rate_limited_for(window, Some("2")));
+        // Readers of separate backends, which share only the host.
+        let readers: Vec<_> = (0..8)
+            .map(|i| scripted_reader(&format!("/test-shared-hold-{i}"), &registry, 3))
+            .collect();
+
+        thread::scope(|scope| {
+            let mut reads = vec![scope.spawn(|| read_blob_16(&readers[0]))];
+            // Start the other reads once the first has got its 429 and holds the host.
+            while crate::backend::hold::HOST_HOLDS
+                .remaining(&registry.host())
+                .is_none()
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            for reader in &readers[1..] {
+                reads.push(scope.spawn(move || read_blob_16(reader)));
+            }
+            for read in reads {
+                assert_eq!(read.join().unwrap().unwrap(), BLOB.as_bytes());
+            }
+        });
+
+        // Only the first read sent a request while the registry rate limited; every read sent
+        // one request once the hold ended.
+        let times = registry.request_times();
+        assert_eq!(times.len(), 9);
+        let in_window = times.iter().filter(|t| **t - times[0] < window).count();
+        assert_eq!(in_window, 1);
+        for t in &times[1..] {
+            let wait = *t - times[0];
+            assert!(
+                wait >= Duration::from_secs(2) && wait < Duration::from_millis(2600),
+                "{wait:?}"
+            );
+        }
+
+        assert_eq!(metric(&readers[0], "read_rate_limited"), 1);
+        for reader in &readers {
+            assert_eq!(metric(reader, "read_hold_waits"), 1);
+        }
+        for reader in &readers[1..] {
+            assert_eq!(metric(reader, "read_rate_limited"), 0);
+        }
+    }
+
+    #[test]
+    fn test_concurrent_reads_succeed_after_429_window() {
+        // Shorter than the shortest the backoff can wait over the retries (270 ms).
+        let window = Duration::from_millis(200);
+        let registry = ScriptedRegistry::start(rate_limited_for(window, None));
+        let readers: Vec<_> = (0..4)
+            .map(|i| scripted_reader(&format!("/test-429-window-{i}"), &registry, 8))
+            .collect();
+
+        let start = std::time::Instant::now();
+        thread::scope(|scope| {
+            let reads: Vec<_> = readers
+                .iter()
+                .map(|reader| scope.spawn(move || read_blob_16(reader)))
+                .collect();
+            for read in reads {
+                assert_eq!(read.join().unwrap().unwrap(), BLOB.as_bytes());
+            }
+        });
+
+        // A read waits at most the sum of its backoffs plus a hold's jitter per retry.
+        let policy = readers[0].retry_policy();
+        let bound: Duration = (0..8)
+            .map(|n| policy.max_backoff(n) + policy.max_backoff(n) / 4)
+            .sum();
+        let elapsed = start.elapsed();
+        assert!(elapsed < bound + Duration::from_millis(500), "{elapsed:?}");
+    }
+
+    #[test]
+    fn test_read_gives_up_after_retry_limit_429s() {
+        let registry = ScriptedRegistry::start(|_| too_many_requests(None));
+        let reader = scripted_reader("/test-429-retry-limit", &registry, 3);
+        let err = read_blob_16(&reader).unwrap_err();
+        assert!(matches!(err.classify(), ErrorClass::RateLimited { .. }));
+
+        let times = registry.request_times();
+        assert_eq!(times.len(), 4);
+        assert_backoff(&times, reader.retry_policy(), true);
+        assert_eq!(metric(&reader, "read_rate_limited"), 4);
+        assert_eq!(metric(&reader, "read_hold_waits"), 3);
     }
 }

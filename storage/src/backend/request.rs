@@ -20,7 +20,8 @@ use reqwest::{
 
 use nydus_api::ProxyConfig;
 
-use crate::backend::connection::{Connection, ConnectionError, ReqBody, StatusError};
+use crate::backend::connection::{host_key, Connection, ConnectionError, ReqBody, StatusError};
+use crate::backend::hold::HOST_HOLDS;
 use crate::backend::BackendContext;
 
 #[cfg(feature = "backend-dragonfly-proxy")]
@@ -209,6 +210,19 @@ impl Request {
         self.dragonfly_scheduler_endpoint().is_empty()
     }
 
+    /// If `url`'s host is held after a 429, waits for the hold to end, plus a jitter.
+    fn wait_for_host_hold(url: &str, context: &mut BackendContext) {
+        let Some(host) = host_key(url) else { return };
+        if let Some(wait) = HOST_HOLDS.wait(&host) {
+            warn!(
+                "{} is rate limited, waiting {:?} to send {} {}",
+                host, wait, context.method, url
+            );
+            std::thread::sleep(wait);
+            context.hold_wait += wait;
+        }
+    }
+
     /// Route a request through the appropriate path.
     #[allow(clippy::too_many_arguments)]
     pub fn call<R: Read + Clone + Send + 'static>(
@@ -241,6 +255,7 @@ impl Request {
                 self.proxy_config.url.is_empty(),
                 url,
             );
+            Self::wait_for_host_hold(url, context);
             return self
                 .connection
                 .call_with_proxy_control(
