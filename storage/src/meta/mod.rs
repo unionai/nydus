@@ -547,9 +547,12 @@ impl BlobCompressionContextInfo {
             if let Some(reader) = reader {
                 let toc_path = format!("{blob_path}.{BLOB_TOC_FILE_SUFFIX}");
                 let location = if blob_info.blob_toc_size() != 0 {
-                    let blob_size = reader
-                        .blob_size()
-                        .map_err(|_e| eio!("failed to get blob size"))?;
+                    let blob_size = reader.blob_size().map_err(|e| {
+                        std::io::Error::other(BackendReadFailed(format!(
+                            "failed to get blob size, {}",
+                            e
+                        )))
+                    })?;
                     let offset = blob_size - blob_info.blob_toc_size() as u64;
                     let mut location = TocLocation::new(offset, blob_info.blob_toc_size() as u64);
                     let digest = blob_info.blob_toc_digest();

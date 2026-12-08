@@ -22,6 +22,8 @@ use crate::backend::{BlobBufReader, BlobReader};
 use crate::factory::BlobFactory;
 use crate::utils::{alloc_buf, AlignedBuf};
 
+use super::BackendReadFailed;
+
 /// File name for RAFS data chunks.
 pub const TOC_ENTRY_BLOB_RAW: &str = "image.blob";
 /// File name for RAFS meta/bootstrap.
@@ -424,9 +426,9 @@ impl TocEntryList {
     ) -> Result<(AlignedBuf, u64)> {
         location.validate()?;
         let (offset, size) = if location.auto_detect {
-            let blob_size = reader
-                .blob_size()
-                .map_err(|e| eio!(format!("failed to get blob size, {}", e)))?;
+            let blob_size = reader.blob_size().map_err(|e| {
+                std::io::Error::other(BackendReadFailed(format!("failed to get blob size, {}", e)))
+            })?;
             let size = if blob_size > 0x1000 {
                 0x1000
             } else {
@@ -439,9 +441,14 @@ impl TocEntryList {
 
         let size = size as usize;
         let mut buf = alloc_buf(size);
-        let sz = reader
-            .read(&mut buf, offset)
-            .map_err(|e| eother!(format!("failed to read ToC from backend, {}", e)))?;
+        // The read already retried what a retry can fix, so mark its failure as one a caller
+        // shouldn't retry on top.
+        let sz = reader.read(&mut buf, offset).map_err(|e| {
+            std::io::Error::other(BackendReadFailed(format!(
+                "failed to read ToC from backend, {}",
+                e
+            )))
+        })?;
         if sz != size {
             return Err(eother!(format!(
                 "failed to read ToC from backend, expect {}, got {} bytes",
@@ -1083,5 +1090,32 @@ mod tests {
     #[test]
     fn test_toc_entry_struct_size() {
         assert_eq!(std::mem::size_of::<TocEntry>(), 128);
+    }
+
+    #[test]
+    fn test_toc_read_failure_is_a_failed_backend_read() {
+        use crate::meta::tests::FailingReader;
+        use nydus_utils::metrics::BackendMetrics;
+        use std::sync::atomic::Ordering;
+        use vmm_sys_util::tempdir::TempDir;
+
+        let reader = FailingReader {
+            metrics: BackendMetrics::new("toc-read-fails", "test"),
+            retry_limit: 2,
+            error: || crate::backend::BackendError::Unsupported("transient".to_string()),
+            attempts: Default::default(),
+        };
+        let dir = TempDir::new().unwrap();
+        let location = TocLocation::new(0, 0x1000);
+        let err =
+            match TocEntryList::read_from_cache_file(dir.as_path().join("toc"), &reader, &location)
+            {
+                Ok(_) => panic!("read a ToC from a failing reader"),
+                Err(e) => e,
+            };
+        // The read retried, so a metadata load that fails on it isn't repeated.
+        assert!(BackendReadFailed::is(&err), "{err}");
+        assert_eq!(reader.attempts.load(Ordering::SeqCst), 3);
+        reader.metrics.release().unwrap();
     }
 }
