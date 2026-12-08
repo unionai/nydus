@@ -106,6 +106,9 @@ pub enum ConnectionError {
     ErrorWithMsg(String),
     /// The server answered with a failure status.
     Status(StatusError),
+    /// A prefetch request wasn't sent because its host, the `host:port` given, is held after a
+    /// 429.
+    HostHeld(String),
     Common(reqwest::Error),
     Format(reqwest::Error),
     Url(String, ParseError),
@@ -126,6 +129,7 @@ impl ConnectionError {
                 }
             }
             ConnectionError::Status(e) if e.status.is_client_error() => ErrorClass::FailFast,
+            ConnectionError::HostHeld(_) => ErrorClass::HostHeld,
             _ => ErrorClass::Transient,
         }
     }
@@ -138,6 +142,9 @@ impl fmt::Display for ConnectionError {
             ConnectionError::ErrorWithMsg(s) => write!(f, "network error, {s}"),
             ConnectionError::Status(e) => {
                 write!(f, "network error, HTTP {}, {}", e.status, e.message)
+            }
+            ConnectionError::HostHeld(host) => {
+                write!(f, "prefetch not sent, {host} is rate limited")
             }
             ConnectionError::Common(e) => write!(f, "network error, {e}"),
             ConnectionError::Format(e) => write!(f, "{e}"),
@@ -867,6 +874,10 @@ mod tests {
         assert_eq!(
             ConnectionError::ErrorWithMsg("timed out".to_string()).classify(),
             ErrorClass::Transient
+        );
+        assert_eq!(
+            ConnectionError::HostHeld("registry.example.com:443".to_string()).classify(),
+            ErrorClass::HostHeld
         );
     }
 

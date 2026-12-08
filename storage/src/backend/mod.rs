@@ -191,6 +191,8 @@ pub enum ErrorClass {
         host: Option<String>,
         retry_after: Option<Duration>,
     },
+    /// A prefetch read wasn't sent because its host is held after a 429.
+    HostHeld,
     /// Anything else, such as a connection error, a timeout, a 5xx or a short read.
     Transient,
 }
@@ -522,8 +524,9 @@ fn retry_through_proxy(
     // 4. An error a retry can't fix, such as a 404 or a shut-down connection. A shut-down
     //    connection fails every retry too: retrying it only holds the caller (and any lock it
     //    holds) through the QPS limiter's waits.
-    let final_error =
-        proxy_forbidden || (proxy_limited && is_prefetch) || *class == ErrorClass::FailFast;
+    let final_error = proxy_forbidden
+        || (proxy_limited && is_prefetch)
+        || matches!(class, ErrorClass::FailFast | ErrorClass::HostHeld);
     if *retry_count == 0 || final_error {
         return false;
     }
@@ -565,7 +568,9 @@ fn retry_through_proxy(
 ///   read, waits for the hold to end.
 /// - An on-demand read is retried `RetryPolicy::retry_limit` times. After a 429 the retry waits
 ///   for the hold; after another error it waits `RetryPolicy::backoff(n)`.
-/// - A prefetch read is retried once, after a random 100ms-1s.
+/// - A prefetch read yields the host's quota to on-demand reads: it gives up on a 429, and on
+///   finding its host held, which `Request::call()` reports as `HostHeld` without sending. It
+///   retries another error once, after a random 100ms-1s.
 fn retry_direct(
     class: ErrorClass,
     is_prefetch: bool,
@@ -573,7 +578,7 @@ fn retry_direct(
     retry_count: &mut u32,
     retries: &mut u32,
 ) -> bool {
-    if class == ErrorClass::FailFast {
+    if matches!(class, ErrorClass::FailFast | ErrorClass::HostHeld) {
         return false;
     }
     let backoff = policy.backoff(*retries);
@@ -588,7 +593,7 @@ fn retry_direct(
             None => hold = Some(wait),
         }
     }
-    if *retry_count == 0 {
+    if *retry_count == 0 || (is_prefetch && matches!(class, ErrorClass::RateLimited { .. })) {
         return false;
     }
     *retry_count -= 1;

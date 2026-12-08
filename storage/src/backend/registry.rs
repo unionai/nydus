@@ -25,7 +25,8 @@ use crate::backend::connection::{Connection, ConnectionConfig, ConnectionError, 
 use crate::backend::request;
 use crate::backend::request::is_success_status;
 use crate::backend::{
-    BackendContext, BackendError, BackendResult, BlobBackend, BlobReader, ErrorClass, RetryPolicy,
+    BackendContext, BackendError, BackendResult, BlobBackend, BlobReader, ErrorClass,
+    RequestSource, RetryPolicy,
 };
 
 const REGISTRY_CLIENT_ID: &str = "nydus-registry-client";
@@ -406,21 +407,23 @@ impl RegistryState {
                 self.token_refresh_at.store(None);
                 debug!("refreshed basic registry auth after registry_auth config update");
             }
-            Some(ConfigAuthUpdate::RefreshBearer(auth)) => match self.get_token(auth, request) {
-                Ok(token) => {
-                    let last_cached_auth = self.cached_auth.get();
-                    self.cached_auth
-                        .set(&last_cached_auth, format!("Bearer {}", token.token));
-                    debug!("refreshed bearer registry token after registry_auth config update");
-                }
-                Err(err) => {
-                    warn!(
+            Some(ConfigAuthUpdate::RefreshBearer(auth)) => {
+                match self.get_token(auth, request, RequestSource::OnDemand) {
+                    Ok(token) => {
+                        let last_cached_auth = self.cached_auth.get();
+                        self.cached_auth
+                            .set(&last_cached_auth, format!("Bearer {}", token.token));
+                        debug!("refreshed bearer registry token after registry_auth config update");
+                    }
+                    Err(err) => {
+                        warn!(
                         "failed to refresh registry token after registry_auth config update: {}",
                         err
                     );
-                    self.clear_cached_auth();
+                        self.clear_cached_auth();
+                    }
                 }
-            },
+            }
         }
     }
 
@@ -429,27 +432,31 @@ impl RegistryState {
         &self,
         auth: BearerAuth,
         request: &request::Request,
+        source: RequestSource,
     ) -> RegistryResult<TokenResponse> {
         let http_get = self
             .cached_auth_using_http_get
             .get(&self.host)
             .unwrap_or_default();
         let resp = if http_get {
-            self.fetch_token(&auth, request, Method::GET)?
+            self.fetch_token(&auth, request, Method::GET, source)?
         } else {
-            match self.fetch_token(&auth, request, Method::POST) {
+            match self.fetch_token(&auth, request, Method::POST, source) {
                 Ok(resp) => resp,
-                // A GET wouldn't fare better when the auth server rate limited the POST or the
+                // A GET wouldn't fare better when the auth server is rate limiting or the
                 // connection is shut down, and it would add to the load.
                 Err(RegistryError::Request(e))
                     if matches!(e, ConnectionError::Disconnected)
-                        || matches!(e.classify(), ErrorClass::RateLimited { .. }) =>
+                        || matches!(
+                            e.classify(),
+                            ErrorClass::RateLimited { .. } | ErrorClass::HostHeld
+                        ) =>
                 {
                     return Err(RegistryError::Request(e));
                 }
                 Err(_) => {
                     warn!("retry http GET method to get auth token");
-                    let resp = self.fetch_token(&auth, request, Method::GET)?;
+                    let resp = self.fetch_token(&auth, request, Method::GET, source)?;
                     // Cache http method for next use.
                     self.cached_auth_using_http_get.set(self.host.clone(), true);
                     resp
@@ -484,6 +491,7 @@ impl RegistryState {
         auth: &BearerAuth,
         request: &request::Request,
         method: Method,
+        source: RequestSource,
     ) -> RegistryResult<request::Response> {
         let mut headers = HeaderMap::new();
 
@@ -523,7 +531,10 @@ impl RegistryState {
             }
         }
 
-        let mut ctx = BackendContext::default();
+        let mut ctx = BackendContext {
+            request_source: source,
+            ..Default::default()
+        };
         let token_resp = request
             .call::<&[u8]>(
                 method.clone(),
@@ -546,11 +557,16 @@ impl RegistryState {
         Ok(token_resp)
     }
 
-    fn get_auth_header(&self, auth: Auth, request: &request::Request) -> RegistryResult<String> {
+    fn get_auth_header(
+        &self,
+        auth: Auth,
+        request: &request::Request,
+        source: RequestSource,
+    ) -> RegistryResult<String> {
         match auth {
             Auth::Basic(_) => Ok(format!("Basic {}", self.get_config_auth())),
             Auth::Bearer(auth) => {
-                let token = self.get_token(auth, request)?;
+                let token = self.get_token(auth, request, source)?;
                 Ok(format!("Bearer {}", token.token))
             }
         }
@@ -792,7 +808,9 @@ impl RegistryReader {
             if let Some(resp_auth_header) = resp.headers().get(HEADER_WWW_AUTHENTICATE) {
                 // Get token from registry authorization server
                 if let Some(auth) = RegistryState::parse_auth(resp_auth_header) {
-                    let auth_header = self.state.get_auth_header(auth, &self.request)?;
+                    let auth_header =
+                        self.state
+                            .get_auth_header(auth, &self.request, context.request_source)?;
 
                     headers.insert(
                         HEADER_AUTHORIZATION,
@@ -1262,7 +1280,11 @@ impl Registry {
                             if let Some(cached_bearer_auth) =
                                 state.cached_bearer_auth.load().as_deref()
                             {
-                                match state.get_token(cached_bearer_auth.to_owned(), &request) {
+                                match state.get_token(
+                                    cached_bearer_auth.to_owned(),
+                                    &request,
+                                    RequestSource::OnDemand,
+                                ) {
                                     Ok(token) => {
                                         let new_cached_auth = format!("Bearer {}", token.token);
                                         debug!(
@@ -3022,5 +3044,64 @@ mod tests {
         assert_backoff(&times, reader.retry_policy(), true);
         assert_eq!(metric(&reader, "read_rate_limited"), 4);
         assert_eq!(metric(&reader, "read_hold_waits"), 3);
+    }
+
+    #[test]
+    fn test_prefetch_gives_up_on_429() {
+        let registry = ScriptedRegistry::start(|_| too_many_requests(None));
+        let reader = scripted_reader("/test-prefetch-429", &registry, 8);
+        let mut buf = [0u8; 16];
+        let err = reader
+            .read_with_source(&mut buf, 0, RequestSource::Prefetch)
+            .unwrap_err();
+        assert!(matches!(err.classify(), ErrorClass::RateLimited { .. }));
+        assert_eq!(registry.requests().len(), 1);
+        // The 429 holds the host for other reads all the same.
+        assert!(crate::backend::hold::HOST_HOLDS
+            .remaining(&registry.host())
+            .is_some());
+    }
+
+    #[test]
+    fn test_prefetch_gives_up_on_held_host() {
+        let registry = ScriptedRegistry::start(|_| blob_ok());
+        let reader = scripted_reader("/test-prefetch-held-host", &registry, 8);
+        crate::backend::hold::HOST_HOLDS.hold(
+            &registry.host(),
+            std::time::Instant::now() + Duration::from_secs(30),
+        );
+
+        let start = std::time::Instant::now();
+        let mut buf = [0u8; 16];
+        let err = reader
+            .read_with_source(&mut buf, 0, RequestSource::Prefetch)
+            .unwrap_err();
+        assert_eq!(err.classify(), ErrorClass::HostHeld);
+        assert!(start.elapsed() < Duration::from_millis(100));
+        assert!(registry.requests().is_empty());
+    }
+
+    #[test]
+    fn test_prefetch_token_fetch_gives_up_on_held_auth_host() {
+        // The auth server is a separate host from the registry, and it is held.
+        let auth = ScriptedRegistry::start(|_| {
+            let body = r#"{"token":"fake-token","expires_in":3600}"#;
+            http_response("200 OK", &[("Content-Type", "application/json")], body)
+        });
+        let auth_addr = auth.host();
+        let registry = ScriptedRegistry::start(move |_| unauthorized(&auth_addr));
+        let reader = scripted_reader("/test-prefetch-held-auth-host", &registry, 8);
+        crate::backend::hold::HOST_HOLDS.hold(
+            &auth.host(),
+            std::time::Instant::now() + Duration::from_secs(30),
+        );
+
+        let mut buf = [0u8; 16];
+        let err = reader
+            .read_with_source(&mut buf, 0, RequestSource::Prefetch)
+            .unwrap_err();
+        assert_eq!(err.classify(), ErrorClass::HostHeld);
+        assert_eq!(registry.requests().len(), 1);
+        assert!(auth.requests().is_empty());
     }
 }

@@ -210,10 +210,18 @@ impl Request {
         self.dragonfly_scheduler_endpoint().is_empty()
     }
 
-    /// If `url`'s host is held after a 429, waits for the hold to end, plus a jitter.
-    fn wait_for_host_hold(url: &str, context: &mut BackendContext) {
-        let Some(host) = host_key(url) else { return };
+    /// If `url`'s host is held after a 429, waits for the hold to end, plus a jitter. A prefetch
+    /// doesn't wait: it fails with `ConnectionError::HostHeld`, leaving the quota to on-demand
+    /// reads.
+    fn wait_for_host_hold(url: &str, context: &mut BackendContext) -> RequestResult<()> {
+        let Some(host) = host_key(url) else {
+            return Ok(());
+        };
         if let Some(wait) = HOST_HOLDS.wait(&host) {
+            if context.request_source == crate::backend::RequestSource::Prefetch {
+                debug!("{} is rate limited, not sending prefetch {}", host, url);
+                return Err(RequestError::Connection(ConnectionError::HostHeld(host)));
+            }
             warn!(
                 "{} is rate limited, waiting {:?} to send {} {}",
                 host, wait, context.method, url
@@ -221,6 +229,7 @@ impl Request {
             std::thread::sleep(wait);
             context.hold_wait += wait;
         }
+        Ok(())
     }
 
     /// Route a request through the appropriate path.
@@ -255,7 +264,7 @@ impl Request {
                 self.proxy_config.url.is_empty(),
                 url,
             );
-            Self::wait_for_host_hold(url, context);
+            Self::wait_for_host_hold(url, context)?;
             return self
                 .connection
                 .call_with_proxy_control(
