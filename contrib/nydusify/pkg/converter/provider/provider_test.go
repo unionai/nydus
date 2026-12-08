@@ -430,3 +430,19 @@ func TestBytesReaderAt(t *testing.T) {
 
 	require.NoError(t, br.Close())
 }
+
+func TestReferrersTagRefKeepsTheRepository(t *testing.T) {
+	subj := ocispec.Descriptor{Digest: digest.Digest("sha256:" + strings.Repeat("ab", 32))}
+	tag := "sha256-" + strings.Repeat("ab", 32)
+	for _, tc := range []struct{ ref, want string }{
+		{"registry.example:5000/team/image", "registry.example:5000/team/image:" + tag},
+		{"registry.example:5000/team/image:v1", "registry.example:5000/team/image:" + tag},
+		{"registry.example:5000/team/image@sha256:" + strings.Repeat("cd", 32), "registry.example:5000/team/image:" + tag},
+		{"registry.example/team/image:v1", "registry.example/team/image:" + tag},
+		{"image", "docker.io/library/image:" + tag},
+	} {
+		got, err := referrersTagRef(tc.ref, subj)
+		require.NoError(t, err, tc.ref)
+		require.Equal(t, tc.want, got, tc.ref)
+	}
+}

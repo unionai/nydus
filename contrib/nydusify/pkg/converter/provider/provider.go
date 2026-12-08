@@ -25,6 +25,7 @@ import (
 	"github.com/containerd/containerd/v2/core/remotes/docker"
 	"github.com/containerd/errdefs"
 	"github.com/containerd/platforms"
+	"github.com/distribution/reference"
 	nydusifyutils "github.com/dragonflyoss/nydus/contrib/nydusify/pkg/utils"
 	"github.com/goharbor/acceleration-service/pkg/cache"
 	accelcontent "github.com/goharbor/acceleration-service/pkg/content"
@@ -264,9 +265,12 @@ func (pvd *Provider) pushReferrersIndex(ctx context.Context, referrerDesc ocispe
 		MediaType: index.MediaType,
 	}
 
-	ref := trimTag(referrerRef) + ":" + strings.ReplaceAll(subjDesc.Digest.String(), ":", "-")
+	ref, err := referrersTagRef(referrerRef, subjDesc)
+	if err != nil {
+		return err
+	}
 
-	desc, err := utils.WriteJSON(ctx, pvd.ContentStore(), &index, *desc, ref, nil)
+	desc, err = utils.WriteJSON(ctx, pvd.ContentStore(), &index, *desc, ref, nil)
 	if err != nil {
 		return err
 	}
@@ -275,12 +279,20 @@ func (pvd *Provider) pushReferrersIndex(ctx context.Context, referrerDesc ocispe
 	return err
 }
 
-func trimTag(ref string) string {
-	i := strings.LastIndex(ref, ":")
-	if i > -1 {
-		ref = ref[:i]
+// referrersTagRef names the referrers fallback index for a subject: the referrer's repository,
+// with any tag or digest dropped, tagged with the subject digest as <alg>-<hex>. Splitting the
+// reference at its last colon instead would cut at a registry port or inside a digest.
+func referrersTagRef(referrerRef string, subjDesc ocispec.Descriptor) (string, error) {
+	named, err := reference.ParseDockerRef(referrerRef)
+	if err != nil {
+		return "", errors.Wrapf(err, "parse referrer reference %s", referrerRef)
 	}
-	return ref
+	tag := strings.ReplaceAll(subjDesc.Digest.String(), ":", "-")
+	tagged, err := reference.WithTag(reference.TrimNamed(named), tag)
+	if err != nil {
+		return "", errors.Wrapf(err, "tag %s with %s", referrerRef, tag)
+	}
+	return tagged.String(), nil
 }
 
 func readManifest(ctx context.Context, cs content.Store, desc ocispec.Descriptor) (ocispec.Manifest, error) {
