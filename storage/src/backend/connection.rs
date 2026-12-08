@@ -127,6 +127,10 @@ impl ConnectionError {
                     retry_after: e.retry_after,
                 }
             }
+            // A server that gave up waiting for the request may well take it again.
+            ConnectionError::Status(e) if e.status == StatusCode::REQUEST_TIMEOUT => {
+                ErrorClass::Transient
+            }
             ConnectionError::Status(e) if e.status.is_client_error() => ErrorClass::FailFast,
             ConnectionError::HostHeld(_) => ErrorClass::HostHeld,
             _ => ErrorClass::Transient,
@@ -845,7 +849,7 @@ mod tests {
                 "{status}"
             );
         }
-        for status in [500, 502, 503, 504] {
+        for status in [408, 500, 502, 503, 504] {
             assert_eq!(
                 status_error(status, None).classify(),
                 ErrorClass::Transient,

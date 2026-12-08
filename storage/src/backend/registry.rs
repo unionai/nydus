@@ -3187,4 +3187,18 @@ mod tests {
             2
         );
     }
+
+    #[test]
+    fn test_read_retries_408() {
+        let registry = ScriptedRegistry::start(first_n(
+            2,
+            |_| http_response("408 Request Timeout", &[], ""),
+            |_| blob_ok(),
+        ));
+        let reader = scripted_reader("/test-read-retries-408", &registry, 3);
+        assert_eq!(read_blob_16(&reader).unwrap(), BLOB.as_bytes());
+        let times = registry.request_times();
+        assert_eq!(times.len(), 3);
+        assert_backoff(&times, reader.retry_policy(), false);
+    }
 }

@@ -339,10 +339,10 @@ built from its `retry_limit`. `BackendError::classify()` sorts errors into:
 
 | Class | Errors | On-demand | Prefetch |
 |---|---|---|---|
-| `FailFast` | 4xx other than 429, malformed URL, shut-down connection | No retry | No retry |
+| `FailFast` | 4xx other than 408 and 429, malformed URL, shut-down connection | No retry | No retry |
 | `RateLimited` | 429, including from a redirected blob URL or the auth server | Hold the host, retry | Hold the host, give up |
 | `HostHeld` | Prefetch not sent because its host is held | (never) | Give up |
-| `Transient` | Anything else: connection errors, timeouts, 5xx, short reads | Back off, retry | Retry once after 100ms-1s |
+| `Transient` | Anything else: connection errors, timeouts, 408, 5xx, short reads | Back off, retry | Retry once after 100ms-1s |
 
 An on-demand read retries `retry_limit` times; 0 means no retry. Before retry
 `n` it waits for a duration drawn with equal jitter from `[d/2, d]`, where

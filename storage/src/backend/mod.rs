@@ -183,7 +183,8 @@ impl fmt::Display for BackendError {
 /// How `retry_op` treats a failed read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorClass {
-    /// Retrying can't help: a 4xx other than 429, a malformed URL, or a shut-down connection.
+    /// Retrying can't help: a 4xx other than 408 and 429, a malformed URL, or a shut-down
+    /// connection.
     FailFast,
     /// The server answered 429. `host` is the `host:port` that answered, `retry_after` its
     /// `Retry-After`.
@@ -193,7 +194,7 @@ pub enum ErrorClass {
     },
     /// A prefetch read wasn't sent because its host is held after a 429.
     HostHeld,
-    /// Anything else, such as a connection error, a timeout, a 5xx or a short read.
+    /// Anything else, such as a connection error, a timeout, a 408, a 5xx or a short read.
     Transient,
 }
 
