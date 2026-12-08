@@ -3189,6 +3189,23 @@ mod tests {
         }
 
         #[test]
+        fn test_429_with_a_cut_off_body_keeps_its_status() {
+            // The body is cut off: the connection closes before Content-Length bytes arrive.
+            let registry = ScriptedRegistry::start(|_| {
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort".to_string()
+            });
+            let resp = reqwest::blocking::get(format!("http://{}/v2/", registry.host())).unwrap();
+            match crate::backend::connection::respond(resp, true) {
+                Err(ConnectionError::Status(e)) => {
+                    assert_eq!(e.status, StatusCode::TOO_MANY_REQUESTS);
+                    assert_eq!(e.retry_after, Some(Duration::from_secs(7)));
+                    assert_eq!(e.host, Some(registry.host()));
+                }
+                other => panic!("expected a status error, got {other:?}"),
+            }
+        }
+
+        #[test]
         fn test_prefetch_gives_up_on_held_host() {
             let registry = ScriptedRegistry::start(|_| blob_ok());
             let reader = scripted_reader("/test-prefetch-held-host", &registry, 8);

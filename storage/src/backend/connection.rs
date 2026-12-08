@@ -382,7 +382,11 @@ pub(crate) fn respond(resp: Response, catch_status: bool) -> ConnectionResult<Re
             Some(resp.url().as_str()),
             String::new(),
         );
-        err.message = resp.text().map_err(ConnectionError::Format)?;
+        // A body that can't be read still leaves the status and its Retry-After, which decide
+        // how the request is retried.
+        err.message = resp
+            .text()
+            .unwrap_or_else(|e| format!("failed to read response body: {}", e));
         Err(ConnectionError::Status(err))
     }
 }
