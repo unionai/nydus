@@ -95,6 +95,14 @@ impl PersistMap {
         }
 
         let filename = filename.as_ref();
+        // A warm mount opens the published map as it is. Building a new map first would need a
+        // free inode and block, and on a full filesystem the header write through the mapping
+        // kills the process with SIGBUS instead of returning an error.
+        match Self::existing(filename, chunk_count) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            result => return result,
+        }
+
         let dir = filename
             .parent()
             .map(|d| {
@@ -107,6 +115,8 @@ impl PersistMap {
             .ok_or_else(|| einval!("missing filename"))?;
 
         // Create an annonymous file
+        #[cfg(test)]
+        TEMP_MAPS_CREATED.with(|n| n.set(n.get() + 1));
         let file = AnonymousFile::open(&dir)?;
 
         let file_size = Self::calc_file_size(chunk_count);
@@ -170,10 +180,14 @@ impl PersistMap {
             .write(true)
             .open(filename)
             .map_err(|err| {
-                einval!(format!(
-                    "failed to open blob chunk_map file {}: {err}",
-                    filename.display()
-                ))
+                // Keep the kind, so that `create` can tell a missing map from a broken one.
+                std::io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to open blob chunk_map file {}: {err}",
+                        filename.display()
+                    ),
+                )
             })?;
 
         let file_size = file.metadata()?.len();
@@ -332,6 +346,12 @@ impl PersistMap {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many new maps `create` started building on this thread.
+    static TEMP_MAPS_CREATED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(target_os = "macos")]
 struct AnonymousFile(TempFile);
 
@@ -399,6 +419,22 @@ mod tests {
     use vmm_sys_util::tempdir::TempDir;
 
     const NUM_CHUNKS: u32 = 1000;
+
+    #[test]
+    fn test_create_opens_an_existing_map_without_building_one() {
+        let dir = TempDir::new().unwrap();
+        let filename = dir.as_path().join("persist-map");
+
+        let map = PersistMap::create(&filename, NUM_CHUNKS).unwrap();
+        map.set_chunk_ready(7).unwrap();
+        drop(map);
+        let built = TEMP_MAPS_CREATED.with(|n| n.get());
+
+        let map = PersistMap::create(&filename, NUM_CHUNKS).unwrap();
+        assert_eq!(TEMP_MAPS_CREATED.with(|n| n.get()), built);
+        assert!(map.is_chunk_ready(7).unwrap());
+        assert!(!map.is_chunk_ready(8).unwrap());
+    }
 
     #[test]
     fn test_persist_map_create() {
