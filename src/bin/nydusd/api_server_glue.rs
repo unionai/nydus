@@ -333,6 +333,13 @@ impl ApiServer {
         update_config(id, &config, |id| {
             // Backends of a RAFS mount take its mountpoint as their id, and backends of the blob
             // cache manager (fscache and singleton daemons) take "/".
+            //
+            // One exception: with chunk validation on and an image with inlined chunk digests,
+            // loading the bootstrap creates a blob device with id "/" before the mount creates
+            // its own, and the mount reuses that backend, which keeps reading "/". An update for
+            // the mountpoint then never reaches it, and one for "/" is rejected unless "/" is
+            // itself a mountpoint. Daemons that mount only "/", or run without validation, aren't
+            // affected.
             fs_service
                 .as_ref()
                 .is_some_and(|s| s.backend_collection().is_rafs_mountpoint(id))
