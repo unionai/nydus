@@ -1229,6 +1229,27 @@ impl FileCacheEntry {
         cursor: &mut MemSliceCursor,
         state: &mut FileIoMergeState,
     ) -> Result<usize> {
+        let mut claimed = Vec::new();
+        self.dispatch_claimed_range(req, cursor, state, &mut claimed)
+            .inspect_err(|_e| {
+                // Release the chunks this read marked pending and didn't fill, so the next
+                // reader of one fetches it instead of waiting for a read that is over.
+                for chunk in claimed {
+                    if !matches!(self.chunk_map.is_ready(chunk.as_ref()), Ok(true)) {
+                        self.chunk_map.clear_pending(chunk.as_ref());
+                    }
+                }
+            })
+    }
+
+    // Reads `req`, adding each chunk it marks pending to `claimed`.
+    fn dispatch_claimed_range(
+        &self,
+        req: &BlobIoRange,
+        cursor: &mut MemSliceCursor,
+        state: &mut FileIoMergeState,
+        claimed: &mut Vec<Arc<dyn BlobChunkInfo>>,
+    ) -> Result<usize> {
         let mut total_read: usize = 0;
 
         trace!("dispatch single io range {:?}", req);
@@ -1237,8 +1258,13 @@ impl FileCacheEntry {
             #[allow(unused_mut)]
             let mut is_ready = match self.chunk_map.check_ready_and_mark_pending(chunk.as_ref()) {
                 Ok(true) => true,
-                Ok(false) => false,
-                Err(StorageError::Timeout) => false, // Retry if waiting for inflight IO timeouts
+                Ok(false) => {
+                    claimed.push(chunk.clone());
+                    false
+                }
+                // Retry if waiting for inflight IO timeouts. The chunk stays marked pending by
+                // the read that holds it, so it isn't this read's to release.
+                Err(StorageError::Timeout) => false,
                 Err(e) => return Err(einval!(e)),
             };
 
@@ -2480,6 +2506,111 @@ mod tests {
             !std::path::Path::new(&format!("{}.blob.meta", blob_file)).exists(),
             "the load ran for a cache that was gone"
         );
+    }
+
+    #[test]
+    fn test_failed_read_releases_its_chunk() {
+        use crate::cache::state::{BlobStateMap, IndexedChunkMap};
+        use crate::device::{BlobIoChunk, BlobIoDesc};
+        use crate::meta::tests::DummyBlobReader;
+        use nydus_utils::metrics::BackendMetrics;
+        use vmm_sys_util::tempdir::TempDir;
+        use vmm_sys_util::tempfile::TempFile;
+
+        let dir = TempDir::new().unwrap();
+        let blob_info = Arc::new(BlobInfo::new(
+            0,
+            "blob".to_string(),
+            0x1000,
+            0x1000,
+            RAFS_DEFAULT_CHUNK_SIZE as u32,
+            1,
+            BlobFeatures::ALIGNED | BlobFeatures::INLINED_FS_META | BlobFeatures::CHUNK_INFO_V2,
+        ));
+        let map_file = dir.as_path().join("chunk_map");
+        // A reader that found the chunk pending would wait this long for it.
+        let chunk_map: Arc<dyn ChunkMap> = Arc::new(
+            BlobStateMap::from(IndexedChunkMap::new(map_file.to_str().unwrap(), 1, true).unwrap())
+                .with_max_inflight_wait(Duration::from_secs(30)),
+        );
+        // The blob's metadata failed to load and won't be retried for an hour, so every read
+        // that needs it fails after marking its chunk pending.
+        let meta = FileCacheMeta {
+            has_error: Arc::new(AtomicBool::new(true)),
+            meta: Arc::new(Mutex::new(None)),
+            loader: Some(Arc::new(FileCacheMetaLoader {
+                blob_file: dir.as_path().join("blob").display().to_string(),
+                blob_info: blob_info.clone(),
+                reader: None,
+                validation: false,
+                next_retry: Mutex::new(Instant::now() + Duration::from_secs(3600)),
+            })),
+        };
+        let metrics = BlobcacheMetrics::new("failed-read-releases", "/tmp");
+        let prefetch_config = Arc::new(AsyncPrefetchConfig {
+            enable: false,
+            threads_count: 1,
+            batch_size: 0,
+            bandwidth_limit: 0,
+        });
+        let empty = TempFile::new().unwrap();
+        let entry = FileCacheEntry {
+            blob_id: "blob".to_string(),
+            blob_info: blob_info.clone(),
+            cache_cipher_object: Default::default(),
+            cache_cipher_context: Default::default(),
+            cas_mgr: None,
+            chunk_map: chunk_map.clone(),
+            file: Arc::new(TempFile::new().unwrap().into_file()),
+            file_path: Arc::new(String::new()),
+            meta: Some(meta),
+            metrics: metrics.clone(),
+            prefetch_state: Arc::new(AtomicU32::new(0)),
+            reader: Arc::new(DummyBlobReader {
+                metrics: BackendMetrics::new("failed-read-releases", "localfs"),
+                file: empty.into_file(),
+            }),
+            runtime: Arc::new(tokio::runtime::Runtime::new().unwrap()),
+            workers: Arc::new(
+                AsyncWorkerMgr::new(metrics.clone(), prefetch_config.clone()).unwrap(),
+            ),
+            blob_compressed_size: 0x1000,
+            blob_uncompressed_size: 0x1000,
+            is_get_blob_object_supported: false,
+            is_raw_data: false,
+            is_cache_encrypted: false,
+            is_direct_chunkmap: true,
+            is_legacy_stargz: false,
+            is_tarfs: false,
+            is_batch: false,
+            is_zran: false,
+            dio_enabled: false,
+            need_validation: false,
+            user_io_batch_size: 0,
+            prefetch_config,
+        };
+
+        let chunk: Arc<dyn BlobChunkInfo> = Arc::new(MockChunkInfo {
+            compress_size: 0x1000,
+            uncompress_size: 0x1000,
+            ..Default::default()
+        });
+        let desc = BlobIoDesc::new(blob_info, BlobIoChunk::from(chunk.clone()), 0, 0x1000, true);
+        let mut buf = vec![0u8; 0x1000];
+        let buffers = [unsafe { FileVolatileSlice::from_raw_ptr(buf.as_mut_ptr(), buf.len()) }];
+        let read = || {
+            let req = BlobIoRange::new(&desc, 1);
+            let mut cursor = MemSliceCursor::new(&buffers);
+            entry.dispatch_one_range(&req, &mut cursor, &mut FileIoMergeState::new())
+        };
+
+        assert!(read().is_err());
+        assert!(!chunk_map.is_pending(chunk.as_ref()).unwrap());
+        // The next read of the chunk tries it itself instead of waiting for the failed one.
+        let start = Instant::now();
+        assert!(read().is_err());
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(!chunk_map.is_pending(chunk.as_ref()).unwrap());
     }
 
     #[test]
