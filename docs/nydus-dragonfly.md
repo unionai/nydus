@@ -352,8 +352,11 @@ A 429 holds the host that answered, as `host:port`, until its `Retry-After`
 (seconds or an HTTP date, at most 60 s) or, without one, the read's next
 backoff. The holds are shared by every backend in the process, only move
 forward, and aren't ended early by a success. Before sending a request
-directly, `Request::call()` waits once for its host's hold to end, plus a
-jitter of up to a quarter of the wait and at most 250 ms. A prefetch doesn't
+directly, `Request::call()` waits for its host's hold to end, plus a jitter
+of up to a quarter of the wait and at most 250 ms. Since each 429 sets the
+hold from when it arrives, 429s landing during the wait can push the hold out,
+so the request keeps waiting while the host is held, up to 60.25 s in all.
+A prefetch doesn't
 wait: it fails with `HostHeld`, leaving the quota to on-demand reads.
 
 With `retry_limit` 8, the backoff sleeps of a read add up to at most 91.5 s.

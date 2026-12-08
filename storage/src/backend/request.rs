@@ -12,6 +12,7 @@
 use std::io::Read;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue},
@@ -21,7 +22,7 @@ use reqwest::{
 use nydus_api::ProxyConfig;
 
 use crate::backend::connection::{host_key, Connection, ConnectionError, ReqBody, StatusError};
-use crate::backend::hold::HOST_HOLDS;
+use crate::backend::hold::{HOST_HOLDS, HOST_HOLD_JITTER_MAX, RETRY_AFTER_MAX};
 use crate::backend::BackendContext;
 
 #[cfg(feature = "backend-dragonfly-proxy")]
@@ -210,23 +211,32 @@ impl Request {
         self.dragonfly_scheduler_endpoint().is_empty()
     }
 
-    /// If `url`'s host is held after a 429, waits for the hold to end, plus a jitter. A prefetch
-    /// doesn't wait: it fails with `ConnectionError::HostHeld`, leaving the quota to on-demand
-    /// reads.
+    /// If `url`'s host is held after a 429, waits for the hold to end, plus a jitter. A 429 that
+    /// arrives during the wait can push the hold out, so the wait goes on while the host is held,
+    /// up to `RETRY_AFTER_MAX` plus `HOST_HOLD_JITTER_MAX` in all, the longest one hold can take.
+    /// A prefetch doesn't wait: it fails with `ConnectionError::HostHeld`, leaving the quota to
+    /// on-demand reads.
     fn wait_for_host_hold(url: &str, context: &mut BackendContext) -> RequestResult<()> {
         let Some(host) = host_key(url) else {
             return Ok(());
         };
-        if let Some(wait) = HOST_HOLDS.wait(&host) {
+        let longest = RETRY_AFTER_MAX + HOST_HOLD_JITTER_MAX;
+        let mut waited = Duration::ZERO;
+        while let Some(wait) = HOST_HOLDS.wait(&host) {
             if context.request_source == crate::backend::RequestSource::Prefetch {
                 debug!("{} is rate limited, not sending prefetch {}", host, url);
                 return Err(RequestError::Connection(ConnectionError::HostHeld(host)));
+            }
+            let wait = wait.min(longest.saturating_sub(waited));
+            if wait.is_zero() {
+                break;
             }
             warn!(
                 "{} is rate limited, waiting {:?} to send {} {}",
                 host, wait, context.method, url
             );
             std::thread::sleep(wait);
+            waited += wait;
             context.hold_wait += wait;
         }
         Ok(())

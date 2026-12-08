@@ -3076,6 +3076,37 @@ mod tests {
         }
 
         #[test]
+        fn test_read_waits_for_a_hold_extended_during_its_wait() {
+            let registry = ScriptedRegistry::start(|_| blob_ok());
+            let reader = scripted_reader("/test-hold-extended", &registry, 8);
+            let host = registry.host();
+            let start = std::time::Instant::now();
+            crate::backend::hold::HOST_HOLDS.hold(&host, start + Duration::from_millis(1000));
+
+            thread::scope(|scope| {
+                // A second 429 with the same Retry-After lands 800 ms later, while the read
+                // waits, and pushes the hold out to 1.8 s.
+                scope.spawn(|| {
+                    thread::sleep(Duration::from_millis(800));
+                    crate::backend::hold::HOST_HOLDS.hold(
+                        &host,
+                        std::time::Instant::now() + Duration::from_millis(1000),
+                    );
+                });
+                assert_eq!(read_blob_16(&reader).unwrap(), BLOB.as_bytes());
+            });
+
+            // One request, sent after the extended hold, not when the first one ended.
+            let times = registry.request_times();
+            assert_eq!(times.len(), 1);
+            assert!(
+                times[0] >= start + Duration::from_millis(1800),
+                "{:?}",
+                times[0] - start
+            );
+        }
+
+        #[test]
         fn test_prefetch_gives_up_on_held_host() {
             let registry = ScriptedRegistry::start(|_| blob_ok());
             let reader = scripted_reader("/test-prefetch-held-host", &registry, 8);
