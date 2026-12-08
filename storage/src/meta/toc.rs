@@ -426,9 +426,9 @@ impl TocEntryList {
     ) -> Result<(AlignedBuf, u64)> {
         location.validate()?;
         let (offset, size) = if location.auto_detect {
-            let blob_size = reader.blob_size().map_err(|e| {
-                std::io::Error::other(BackendReadFailed(format!("failed to get blob size, {}", e)))
-            })?;
+            let blob_size = reader
+                .blob_size()
+                .map_err(|e| eio!(format!("failed to get blob size, {}", e)))?;
             let size = if blob_size > 0x1000 {
                 0x1000
             } else {
