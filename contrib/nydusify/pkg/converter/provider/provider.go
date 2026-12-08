@@ -23,9 +23,9 @@ import (
 	"github.com/containerd/containerd/v2/core/images/archive"
 	"github.com/containerd/containerd/v2/core/remotes"
 	"github.com/containerd/containerd/v2/core/remotes/docker"
+	ctrreference "github.com/containerd/containerd/v2/pkg/reference"
 	"github.com/containerd/errdefs"
 	"github.com/containerd/platforms"
-	"github.com/distribution/reference"
 	nydusifyutils "github.com/dragonflyoss/nydus/contrib/nydusify/pkg/utils"
 	"github.com/goharbor/acceleration-service/pkg/cache"
 	accelcontent "github.com/goharbor/acceleration-service/pkg/content"
@@ -279,20 +279,17 @@ func (pvd *Provider) pushReferrersIndex(ctx context.Context, referrerDesc ocispe
 	return err
 }
 
-// referrersTagRef names the referrers fallback index for a subject: the referrer's repository,
-// with any tag or digest dropped, tagged with the subject digest as <alg>-<hex>. Splitting the
-// reference at its last colon instead would cut at a registry port or inside a digest.
+// referrersTagRef names the referrers fallback index for a subject: the referrer's host and
+// repository, with any tag or digest dropped, tagged with the subject digest as <alg>-<hex>. It
+// parses the reference the way the containerd resolver does for the referrer's own push, so the
+// index lands in the same repository. Cutting at the last colon instead would cut at a registry
+// port or inside a digest.
 func referrersTagRef(referrerRef string, subjDesc ocispec.Descriptor) (string, error) {
-	named, err := reference.ParseDockerRef(referrerRef)
+	spec, err := ctrreference.Parse(referrerRef)
 	if err != nil {
 		return "", errors.Wrapf(err, "parse referrer reference %s", referrerRef)
 	}
-	tag := strings.ReplaceAll(subjDesc.Digest.String(), ":", "-")
-	tagged, err := reference.WithTag(reference.TrimNamed(named), tag)
-	if err != nil {
-		return "", errors.Wrapf(err, "tag %s with %s", referrerRef, tag)
-	}
-	return tagged.String(), nil
+	return spec.Locator + ":" + strings.ReplaceAll(subjDesc.Digest.String(), ":", "-"), nil
 }
 
 func readManifest(ctx context.Context, cs content.Store, desc ocispec.Descriptor) (ocispec.Manifest, error) {

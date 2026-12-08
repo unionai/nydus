@@ -439,7 +439,8 @@ func TestReferrersTagRefKeepsTheRepository(t *testing.T) {
 		{"registry.example:5000/team/image:v1", "registry.example:5000/team/image:" + tag},
 		{"registry.example:5000/team/image@sha256:" + strings.Repeat("cd", 32), "registry.example:5000/team/image:" + tag},
 		{"registry.example/team/image:v1", "registry.example/team/image:" + tag},
-		{"image", "docker.io/library/image:" + tag},
+		// A single-label host stays the host, as it is for the referrer's own push.
+		{"buildreg/image:v1", "buildreg/image:" + tag},
 	} {
 		got, err := referrersTagRef(tc.ref, subj)
 		require.NoError(t, err, tc.ref)
