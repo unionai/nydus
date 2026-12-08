@@ -2371,834 +2371,846 @@ mod tests {
         }
     }
 
-    /// A registry and its token server, which hands out bearer tokens to any client and records
-    /// the Authorization header of every token request.
-    use std::sync::Mutex;
+    /// Tests against registries served on local sockets, which Miri can't run.
+    mod net {
+        use super::*;
 
-    #[derive(Default)]
-    struct MockRegistry {
-        valid_tokens: std::collections::HashSet<String>,
-        token_request_auth: Vec<String>,
-    }
+        /// A registry and its token server, which hands out bearer tokens to any client and records
+        /// the Authorization header of every token request.
+        use std::sync::Mutex;
 
-    fn start_mock_registry() -> (String, Arc<Mutex<MockRegistry>>) {
-        use std::io::{BufRead, BufReader, Read, Write};
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-        let mock = Arc::new(Mutex::new(MockRegistry::default()));
-        let (server_addr, server_mock) = (addr.clone(), mock.clone());
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(stream) = stream else { break };
-                let mut reader = BufReader::new(stream);
-                let mut request_line = String::new();
-                if reader.read_line(&mut request_line).is_err() {
-                    continue;
-                }
-                let path = request_line.split(' ').nth(1).unwrap_or("").to_string();
-                let (mut auth, mut content_length) = (String::new(), 0);
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                        break;
-                    }
-                    if let Some((name, value)) = line.trim_end().split_once(':') {
-                        match name.to_ascii_lowercase().as_str() {
-                            "authorization" => auth = value.trim().to_string(),
-                            "content-length" => content_length = value.trim().parse().unwrap(),
-                            _ => {}
-                        }
-                    }
-                }
-                let mut body = vec![0u8; content_length];
-                let _ = reader.read_exact(&mut body);
-
-                let mut mock = server_mock.lock().unwrap();
-                let response = if path.starts_with("/token") {
-                    mock.token_request_auth.push(auth);
-                    let token = format!("fake-token-{}", mock.token_request_auth.len());
-                    mock.valid_tokens.insert(token.clone());
-                    let body = format!(r#"{{"token":"{token}","expires_in":3600}}"#);
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                } else if auth
-                    .strip_prefix("Bearer ")
-                    .is_some_and(|t| mock.valid_tokens.contains(t))
-                {
-                    "HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\nfake-blob-data!!"
-                        .to_string()
-                } else {
-                    format!(
-                        "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"http://{server_addr}/token\",service=\"fake-registry\",scope=\"repository:test:pull\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    )
-                };
-                drop(mock);
-                let _ = reader.get_mut().write_all(response.as_bytes());
-            }
-        });
-        (addr, mock)
-    }
-
-    // base64 of "old-user:old-password" and "new-user:new-password"
-    const OLD_AUTH: &str = "b2xkLXVzZXI6b2xkLXBhc3N3b3Jk";
-    const NEW_AUTH: &str = "bmV3LXVzZXI6bmV3LXBhc3N3b3Jk";
-
-    fn token_request_auth(mock: &Mutex<MockRegistry>) -> Vec<String> {
-        mock.lock().unwrap().token_request_auth.clone()
-    }
-
-    fn wait_for_token_requests(mock: &Mutex<MockRegistry>, count: usize) -> Vec<String> {
-        // The refresh thread polls every REGISTRY_CONFIG_POLL_INTERVAL seconds.
-        for _ in 0..(REGISTRY_CONFIG_POLL_INTERVAL * 30) {
-            let auth = token_request_auth(mock);
-            if auth.len() >= count {
-                return auth;
-            }
-            thread::sleep(Duration::from_millis(100));
+        #[derive(Default)]
+        struct MockRegistry {
+            valid_tokens: std::collections::HashSet<String>,
+            token_request_auth: Vec<String>,
         }
-        panic!(
-            "expected {count} token requests, got {:?}",
-            token_request_auth(mock)
-        );
-    }
 
-    fn read_blob(reader: &dyn BlobReader) {
-        let mut buf = [0u8; 16];
-        assert_eq!(reader.read(&mut buf, 0).unwrap(), 16);
-        assert_eq!(&buf, b"fake-blob-data!!");
-    }
-
-    #[test]
-    fn test_token_fetch_after_401_sends_updated_registry_auth() {
-        let id = "/test-token-fetch-after-401";
-        let (addr, mock) = start_mock_registry();
-        let config = RegistryConfig {
-            scheme: "http".to_string(),
-            host: addr.clone(),
-            repo: "test".to_string(),
-            retry_limit: 0,
-            ..Default::default()
-        };
-        let con_config: ConnectionConfig = config.clone().into();
-        let request = request::Request::new(
-            Connection::new(&con_config).unwrap(),
-            con_config.proxy.clone(),
-            false,
-            id,
-        );
-        // A state without the refresh thread, so that only the reads below fetch tokens.
-        let state = Arc::new(RegistryState {
-            id: id.to_string(),
-            scheme: Scheme::new(false),
-            host: addr,
-            repo: "test".to_string(),
-            retry_policy: RetryPolicy::new(0),
-            skip_verify: false,
-            blob_url_scheme: String::new(),
-            blob_redirected_host: String::new(),
-            cached_auth_using_http_get: Default::default(),
-            cached_auth: Default::default(),
-            cached_config_auth: Cache::new(OLD_AUTH.to_string()),
-            cached_redirect: Default::default(),
-            token_refresh_at: ArcSwapOption::new(None),
-            cached_bearer_auth: ArcSwapOption::new(None),
-        });
-        state.set_config_auth(Some(OLD_AUTH.to_string()));
-        let reader = RegistryReader {
-            blob_id: "fake-blob".to_string(),
-            request: request.clone(),
-            state,
-            metrics: BackendMetrics::new(id, "registry"),
-            first: First::new(),
-        };
-
-        read_blob(&reader);
-        assert_eq!(token_request_auth(&mock), [format!("Basic {OLD_AUTH}")]);
-
-        // As PUT /api/v1/config does. The cached token is still valid, so reads keep using it.
-        nydus_utils::config::set(
-            id,
-            &nydus_utils::config::Keys::RegistryAuth,
-            NEW_AUTH.to_string(),
-        );
-        read_blob(&reader);
-        read_blob(&reader);
-        assert_eq!(token_request_auth(&mock).len(), 1);
-
-        // Once the token expires, the token fetch after the 401 sends the new credential.
-        mock.lock().unwrap().valid_tokens.clear();
-        read_blob(&reader);
-        assert_eq!(
-            token_request_auth(&mock),
-            [format!("Basic {OLD_AUTH}"), format!("Basic {NEW_AUTH}")]
-        );
-
-        request.shutdown();
-        reader.metrics.release().unwrap();
-        nydus_utils::config::remove(id, &nydus_utils::config::Keys::RegistryAuth);
-    }
-
-    #[test]
-    fn test_refresh_thread_token_fetch_sends_updated_registry_auth() {
-        let id = "/test-refresh-thread-token-fetch";
-        let (addr, mock) = start_mock_registry();
-        let config = RegistryConfig {
-            scheme: "http".to_string(),
-            host: addr,
-            repo: "test".to_string(),
-            auth: Some(OLD_AUTH.to_string()),
-            retry_limit: 0,
-            ..Default::default()
-        };
-        let registry = Registry::new(&config, Some(id)).unwrap();
-        let reader = registry.get_reader("fake-blob").unwrap();
-
-        read_blob(reader.as_ref());
-        assert_eq!(token_request_auth(&mock), [format!("Basic {OLD_AUTH}")]);
-
-        // As PUT /api/v1/config does. The refresh thread notices and fetches a token with the new
-        // credential, without a read.
-        nydus_utils::config::set(
-            id,
-            &nydus_utils::config::Keys::RegistryAuth,
-            NEW_AUTH.to_string(),
-        );
-        let auth = wait_for_token_requests(&mock, 2);
-        assert_eq!(auth[1], format!("Basic {NEW_AUTH}"));
-
-        // The refresh before the token expires also sends the new credential.
-        registry.state.token_refresh_at.store(Some(Arc::new(0)));
-        let auth = wait_for_token_requests(&mock, 3);
-        assert_eq!(auth[2], format!("Basic {NEW_AUTH}"));
-
-        // Reads use the refreshed token.
-        read_blob(reader.as_ref());
-        assert_eq!(token_request_auth(&mock).len(), 3);
-
-        registry.shutdown();
-        nydus_utils::config::remove(id, &nydus_utils::config::Keys::RegistryAuth);
-    }
-
-    /// A request to a `ScriptedRegistry`.
-    struct ScriptedRequest {
-        path: String,
-        /// The `Authorization` header, or "".
-        auth: String,
-        /// The registry's address.
-        addr: String,
-    }
-
-    /// A registry that answers each request with `respond(request)` and logs the time and path of
-    /// every request. It serves connections concurrently.
-    struct ScriptedRegistry {
-        addr: String,
-        log: Arc<Mutex<Vec<(std::time::Instant, String)>>>,
-    }
-
-    impl ScriptedRegistry {
-        fn start<F>(respond: F) -> Self
-        where
-            F: Fn(&ScriptedRequest) -> String + Send + Sync + 'static,
-        {
+        fn start_mock_registry() -> (String, Arc<Mutex<MockRegistry>>) {
             use std::io::{BufRead, BufReader, Read, Write};
             use std::net::TcpListener;
 
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap().to_string();
-            let log = Arc::new(Mutex::new(Vec::new()));
-            let (server_log, server_addr, respond) = (log.clone(), addr.clone(), Arc::new(respond));
+            let mock = Arc::new(Mutex::new(MockRegistry::default()));
+            let (server_addr, server_mock) = (addr.clone(), mock.clone());
             thread::spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(stream) = stream else { break };
-                    let (log, addr, respond) =
-                        (server_log.clone(), server_addr.clone(), respond.clone());
-                    thread::spawn(move || {
-                        let mut reader = BufReader::new(stream);
-                        let mut request_line = String::new();
-                        if reader.read_line(&mut request_line).is_err() {
-                            return;
+                    let mut reader = BufReader::new(stream);
+                    let mut request_line = String::new();
+                    if reader.read_line(&mut request_line).is_err() {
+                        continue;
+                    }
+                    let path = request_line.split(' ').nth(1).unwrap_or("").to_string();
+                    let (mut auth, mut content_length) = (String::new(), 0);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
                         }
-                        let path = request_line.split(' ').nth(1).unwrap_or("").to_string();
-                        let (mut auth, mut content_length) = (String::new(), 0);
-                        loop {
-                            let mut line = String::new();
-                            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                                break;
-                            }
-                            if let Some((name, value)) = line.trim_end().split_once(':') {
-                                match name.to_ascii_lowercase().as_str() {
-                                    "authorization" => auth = value.trim().to_string(),
-                                    "content-length" => {
-                                        content_length = value.trim().parse().unwrap()
-                                    }
-                                    _ => {}
-                                }
+                        if let Some((name, value)) = line.trim_end().split_once(':') {
+                            match name.to_ascii_lowercase().as_str() {
+                                "authorization" => auth = value.trim().to_string(),
+                                "content-length" => content_length = value.trim().parse().unwrap(),
+                                _ => {}
                             }
                         }
-                        let mut body = vec![0u8; content_length];
-                        let _ = reader.read_exact(&mut body);
-                        log.lock()
-                            .unwrap()
-                            .push((std::time::Instant::now(), path.clone()));
-                        let response = respond(&ScriptedRequest { path, auth, addr });
-                        let _ = reader.get_mut().write_all(response.as_bytes());
-                    });
+                    }
+                    let mut body = vec![0u8; content_length];
+                    let _ = reader.read_exact(&mut body);
+
+                    let mut mock = server_mock.lock().unwrap();
+                    let response = if path.starts_with("/token") {
+                        mock.token_request_auth.push(auth);
+                        let token = format!("fake-token-{}", mock.token_request_auth.len());
+                        mock.valid_tokens.insert(token.clone());
+                        let body = format!(r#"{{"token":"{token}","expires_in":3600}}"#);
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else if auth
+                        .strip_prefix("Bearer ")
+                        .is_some_and(|t| mock.valid_tokens.contains(t))
+                    {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\nfake-blob-data!!"
+                            .to_string()
+                    } else {
+                        format!(
+                            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"http://{server_addr}/token\",service=\"fake-registry\",scope=\"repository:test:pull\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    };
+                    drop(mock);
+                    let _ = reader.get_mut().write_all(response.as_bytes());
                 }
             });
-            ScriptedRegistry { addr, log }
+            (addr, mock)
         }
 
-        fn requests(&self) -> Vec<String> {
-            self.log
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|(_, p)| p.clone())
-                .collect()
+        // base64 of "old-user:old-password" and "new-user:new-password"
+        const OLD_AUTH: &str = "b2xkLXVzZXI6b2xkLXBhc3N3b3Jk";
+        const NEW_AUTH: &str = "bmV3LXVzZXI6bmV3LXBhc3N3b3Jk";
+
+        fn token_request_auth(mock: &Mutex<MockRegistry>) -> Vec<String> {
+            mock.lock().unwrap().token_request_auth.clone()
         }
 
-        fn request_times(&self) -> Vec<std::time::Instant> {
-            self.log.lock().unwrap().iter().map(|(t, _)| *t).collect()
-        }
-
-        fn host(&self) -> String {
-            self.addr.clone()
-        }
-    }
-
-    fn http_response(status: &str, headers: &[(&str, &str)], body: &str) -> String {
-        let mut response = format!("HTTP/1.1 {status}\r\n");
-        for (name, value) in headers {
-            response.push_str(&format!("{name}: {value}\r\n"));
-        }
-        response.push_str(&format!(
-            "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        ));
-        response
-    }
-
-    const BLOB: &str = "fake-blob-data!!";
-
-    fn blob_ok() -> String {
-        http_response("200 OK", &[], BLOB)
-    }
-
-    fn too_many_requests(retry_after: Option<&str>) -> String {
-        match retry_after {
-            Some(value) => http_response("429 Too Many Requests", &[("Retry-After", value)], ""),
-            None => http_response("429 Too Many Requests", &[], ""),
-        }
-    }
-
-    fn unauthorized(addr: &str) -> String {
-        let challenge = format!("Bearer realm=\"http://{addr}/token\",service=\"fake-registry\"");
-        http_response("401 Unauthorized", &[("WWW-Authenticate", &challenge)], "")
-    }
-
-    /// Asserts that each wait between `times` is within the jitter bounds of `policy`'s backoff,
-    /// and of a host hold's jitter if `held`.
-    fn assert_backoff(times: &[std::time::Instant], policy: RetryPolicy, held: bool) {
-        for (n, pair) in times.windows(2).enumerate() {
-            let (wait, max) = (pair[1] - pair[0], policy.max_backoff(n as u32));
-            let hold_jitter = if held { max / 4 } else { Duration::ZERO };
-            assert!(
-                wait >= max / 2 && wait < max + hold_jitter + Duration::from_millis(200),
-                "retry {n} waited {wait:?}, expected {:?} to {max:?}",
-                max / 2
+        fn wait_for_token_requests(mock: &Mutex<MockRegistry>, count: usize) -> Vec<String> {
+            // The refresh thread polls every REGISTRY_CONFIG_POLL_INTERVAL seconds.
+            for _ in 0..(REGISTRY_CONFIG_POLL_INTERVAL * 30) {
+                let auth = token_request_auth(mock);
+                if auth.len() >= count {
+                    return auth;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            panic!(
+                "expected {count} token requests, got {:?}",
+                token_request_auth(mock)
             );
         }
-    }
 
-    const TEST_BACKOFF_BASE: Duration = Duration::from_millis(20);
-    const TEST_BACKOFF_CAP: Duration = Duration::from_millis(80);
-
-    /// A reader of blob `fake-blob` in `registry`, with no token refresh thread, which backs off
-    /// from `TEST_BACKOFF_BASE` up to `TEST_BACKOFF_CAP`.
-    fn scripted_reader(id: &str, registry: &ScriptedRegistry, retry_limit: u8) -> TestReader {
-        let config = RegistryConfig {
-            scheme: "http".to_string(),
-            host: registry.addr.clone(),
-            repo: "test".to_string(),
-            retry_limit,
-            ..Default::default()
-        };
-        let con_config: ConnectionConfig = config.into();
-        let request = request::Request::new(
-            Connection::new(&con_config).unwrap(),
-            con_config.proxy.clone(),
-            false,
-            id,
-        );
-        let state = Arc::new(RegistryState {
-            id: id.to_string(),
-            scheme: Scheme::new(false),
-            host: registry.addr.clone(),
-            repo: "test".to_string(),
-            retry_policy: RetryPolicy {
-                retry_limit,
-                backoff_base: TEST_BACKOFF_BASE,
-                backoff_cap: TEST_BACKOFF_CAP,
-                request_timeout: Duration::ZERO,
-            },
-            skip_verify: false,
-            blob_url_scheme: String::new(),
-            blob_redirected_host: String::new(),
-            cached_auth_using_http_get: Default::default(),
-            cached_auth: Default::default(),
-            cached_config_auth: Default::default(),
-            cached_redirect: Default::default(),
-            token_refresh_at: ArcSwapOption::new(None),
-            cached_bearer_auth: ArcSwapOption::new(None),
-        });
-        TestReader(RegistryReader {
-            blob_id: "fake-blob".to_string(),
-            request,
-            state,
-            metrics: BackendMetrics::new(id, "registry"),
-            first: First::new(),
-        })
-    }
-
-    /// A `RegistryReader` that shuts down its connection and releases its metrics when dropped.
-    struct TestReader(RegistryReader);
-
-    impl std::ops::Deref for TestReader {
-        type Target = RegistryReader;
-        fn deref(&self) -> &RegistryReader {
-            &self.0
+        fn read_blob(reader: &dyn BlobReader) {
+            let mut buf = [0u8; 16];
+            assert_eq!(reader.read(&mut buf, 0).unwrap(), 16);
+            assert_eq!(&buf, b"fake-blob-data!!");
         }
-    }
 
-    impl Drop for TestReader {
-        fn drop(&mut self) {
-            self.0.request.shutdown();
-            let _ = self.0.metrics.release();
+        #[test]
+        fn test_token_fetch_after_401_sends_updated_registry_auth() {
+            let id = "/test-token-fetch-after-401";
+            let (addr, mock) = start_mock_registry();
+            let config = RegistryConfig {
+                scheme: "http".to_string(),
+                host: addr.clone(),
+                repo: "test".to_string(),
+                retry_limit: 0,
+                ..Default::default()
+            };
+            let con_config: ConnectionConfig = config.clone().into();
+            let request = request::Request::new(
+                Connection::new(&con_config).unwrap(),
+                con_config.proxy.clone(),
+                false,
+                id,
+            );
+            // A state without the refresh thread, so that only the reads below fetch tokens.
+            let state = Arc::new(RegistryState {
+                id: id.to_string(),
+                scheme: Scheme::new(false),
+                host: addr,
+                repo: "test".to_string(),
+                retry_policy: RetryPolicy::new(0),
+                skip_verify: false,
+                blob_url_scheme: String::new(),
+                blob_redirected_host: String::new(),
+                cached_auth_using_http_get: Default::default(),
+                cached_auth: Default::default(),
+                cached_config_auth: Cache::new(OLD_AUTH.to_string()),
+                cached_redirect: Default::default(),
+                token_refresh_at: ArcSwapOption::new(None),
+                cached_bearer_auth: ArcSwapOption::new(None),
+            });
+            state.set_config_auth(Some(OLD_AUTH.to_string()));
+            let reader = RegistryReader {
+                blob_id: "fake-blob".to_string(),
+                request: request.clone(),
+                state,
+                metrics: BackendMetrics::new(id, "registry"),
+                first: First::new(),
+            };
+
+            read_blob(&reader);
+            assert_eq!(token_request_auth(&mock), [format!("Basic {OLD_AUTH}")]);
+
+            // As PUT /api/v1/config does. The cached token is still valid, so reads keep using it.
+            nydus_utils::config::set(
+                id,
+                &nydus_utils::config::Keys::RegistryAuth,
+                NEW_AUTH.to_string(),
+            );
+            read_blob(&reader);
+            read_blob(&reader);
+            assert_eq!(token_request_auth(&mock).len(), 1);
+
+            // Once the token expires, the token fetch after the 401 sends the new credential.
+            mock.lock().unwrap().valid_tokens.clear();
+            read_blob(&reader);
+            assert_eq!(
+                token_request_auth(&mock),
+                [format!("Basic {OLD_AUTH}"), format!("Basic {NEW_AUTH}")]
+            );
+
+            request.shutdown();
+            reader.metrics.release().unwrap();
+            nydus_utils::config::remove(id, &nydus_utils::config::Keys::RegistryAuth);
         }
-    }
 
-    /// Answers the first `n` requests with `first`, and the rest with `rest`.
-    fn first_n<A, B>(n: usize, first: A, rest: B) -> impl Fn(&ScriptedRequest) -> String
-    where
-        A: Fn(&ScriptedRequest) -> String,
-        B: Fn(&ScriptedRequest) -> String,
-    {
-        let count = std::sync::atomic::AtomicUsize::new(0);
-        move |req| {
-            if count.fetch_add(1, Ordering::SeqCst) < n {
-                first(req)
-            } else {
-                rest(req)
+        #[test]
+        fn test_refresh_thread_token_fetch_sends_updated_registry_auth() {
+            let id = "/test-refresh-thread-token-fetch";
+            let (addr, mock) = start_mock_registry();
+            let config = RegistryConfig {
+                scheme: "http".to_string(),
+                host: addr,
+                repo: "test".to_string(),
+                auth: Some(OLD_AUTH.to_string()),
+                retry_limit: 0,
+                ..Default::default()
+            };
+            let registry = Registry::new(&config, Some(id)).unwrap();
+            let reader = registry.get_reader("fake-blob").unwrap();
+
+            read_blob(reader.as_ref());
+            assert_eq!(token_request_auth(&mock), [format!("Basic {OLD_AUTH}")]);
+
+            // As PUT /api/v1/config does. The refresh thread notices and fetches a token with the new
+            // credential, without a read.
+            nydus_utils::config::set(
+                id,
+                &nydus_utils::config::Keys::RegistryAuth,
+                NEW_AUTH.to_string(),
+            );
+            let auth = wait_for_token_requests(&mock, 2);
+            assert_eq!(auth[1], format!("Basic {NEW_AUTH}"));
+
+            // The refresh before the token expires also sends the new credential.
+            registry.state.token_refresh_at.store(Some(Arc::new(0)));
+            let auth = wait_for_token_requests(&mock, 3);
+            assert_eq!(auth[2], format!("Basic {NEW_AUTH}"));
+
+            // Reads use the refreshed token.
+            read_blob(reader.as_ref());
+            assert_eq!(token_request_auth(&mock).len(), 3);
+
+            registry.shutdown();
+            nydus_utils::config::remove(id, &nydus_utils::config::Keys::RegistryAuth);
+        }
+
+        /// A request to a `ScriptedRegistry`.
+        struct ScriptedRequest {
+            path: String,
+            /// The `Authorization` header, or "".
+            auth: String,
+            /// The registry's address.
+            addr: String,
+        }
+
+        /// A registry that answers each request with `respond(request)` and logs the time and path of
+        /// every request. It serves connections concurrently.
+        struct ScriptedRegistry {
+            addr: String,
+            log: Arc<Mutex<Vec<(std::time::Instant, String)>>>,
+        }
+
+        impl ScriptedRegistry {
+            fn start<F>(respond: F) -> Self
+            where
+                F: Fn(&ScriptedRequest) -> String + Send + Sync + 'static,
+            {
+                use std::io::{BufRead, BufReader, Read, Write};
+                use std::net::TcpListener;
+
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap().to_string();
+                let log = Arc::new(Mutex::new(Vec::new()));
+                let (server_log, server_addr, respond) =
+                    (log.clone(), addr.clone(), Arc::new(respond));
+                thread::spawn(move || {
+                    for stream in listener.incoming() {
+                        let Ok(stream) = stream else { break };
+                        let (log, addr, respond) =
+                            (server_log.clone(), server_addr.clone(), respond.clone());
+                        thread::spawn(move || {
+                            let mut reader = BufReader::new(stream);
+                            let mut request_line = String::new();
+                            if reader.read_line(&mut request_line).is_err() {
+                                return;
+                            }
+                            let path = request_line.split(' ').nth(1).unwrap_or("").to_string();
+                            let (mut auth, mut content_length) = (String::new(), 0);
+                            loop {
+                                let mut line = String::new();
+                                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                                    break;
+                                }
+                                if let Some((name, value)) = line.trim_end().split_once(':') {
+                                    match name.to_ascii_lowercase().as_str() {
+                                        "authorization" => auth = value.trim().to_string(),
+                                        "content-length" => {
+                                            content_length = value.trim().parse().unwrap()
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            let mut body = vec![0u8; content_length];
+                            let _ = reader.read_exact(&mut body);
+                            log.lock()
+                                .unwrap()
+                                .push((std::time::Instant::now(), path.clone()));
+                            let response = respond(&ScriptedRequest { path, auth, addr });
+                            let _ = reader.get_mut().write_all(response.as_bytes());
+                        });
+                    }
+                });
+                ScriptedRegistry { addr, log }
+            }
+
+            fn requests(&self) -> Vec<String> {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(_, p)| p.clone())
+                    .collect()
+            }
+
+            fn request_times(&self) -> Vec<std::time::Instant> {
+                self.log.lock().unwrap().iter().map(|(t, _)| *t).collect()
+            }
+
+            fn host(&self) -> String {
+                self.addr.clone()
             }
         }
-    }
 
-    #[test]
-    fn test_read_fails_fast_on_404_and_403() {
-        for (status, id) in [
-            ("404 Not Found", "/test-read-fails-fast-404"),
-            ("403 Forbidden", "/test-read-fails-fast-403"),
-        ] {
-            let registry = ScriptedRegistry::start(move |_| http_response(status, &[], ""));
-            let reader = scripted_reader(id, &registry, 8);
+        fn http_response(status: &str, headers: &[(&str, &str)], body: &str) -> String {
+            let mut response = format!("HTTP/1.1 {status}\r\n");
+            for (name, value) in headers {
+                response.push_str(&format!("{name}: {value}\r\n"));
+            }
+            response.push_str(&format!(
+                "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ));
+            response
+        }
+
+        const BLOB: &str = "fake-blob-data!!";
+
+        fn blob_ok() -> String {
+            http_response("200 OK", &[], BLOB)
+        }
+
+        fn too_many_requests(retry_after: Option<&str>) -> String {
+            match retry_after {
+                Some(value) => {
+                    http_response("429 Too Many Requests", &[("Retry-After", value)], "")
+                }
+                None => http_response("429 Too Many Requests", &[], ""),
+            }
+        }
+
+        fn unauthorized(addr: &str) -> String {
+            let challenge =
+                format!("Bearer realm=\"http://{addr}/token\",service=\"fake-registry\"");
+            http_response("401 Unauthorized", &[("WWW-Authenticate", &challenge)], "")
+        }
+
+        /// Asserts that each wait between `times` is within the jitter bounds of `policy`'s backoff,
+        /// and of a host hold's jitter if `held`.
+        fn assert_backoff(times: &[std::time::Instant], policy: RetryPolicy, held: bool) {
+            for (n, pair) in times.windows(2).enumerate() {
+                let (wait, max) = (pair[1] - pair[0], policy.max_backoff(n as u32));
+                let hold_jitter = if held { max / 4 } else { Duration::ZERO };
+                assert!(
+                    wait >= max / 2 && wait < max + hold_jitter + Duration::from_millis(200),
+                    "retry {n} waited {wait:?}, expected {:?} to {max:?}",
+                    max / 2
+                );
+            }
+        }
+
+        const TEST_BACKOFF_BASE: Duration = Duration::from_millis(20);
+        const TEST_BACKOFF_CAP: Duration = Duration::from_millis(80);
+
+        /// A reader of blob `fake-blob` in `registry`, with no token refresh thread, which backs off
+        /// from `TEST_BACKOFF_BASE` up to `TEST_BACKOFF_CAP`.
+        fn scripted_reader(id: &str, registry: &ScriptedRegistry, retry_limit: u8) -> TestReader {
+            let config = RegistryConfig {
+                scheme: "http".to_string(),
+                host: registry.addr.clone(),
+                repo: "test".to_string(),
+                retry_limit,
+                ..Default::default()
+            };
+            let con_config: ConnectionConfig = config.into();
+            let request = request::Request::new(
+                Connection::new(&con_config).unwrap(),
+                con_config.proxy.clone(),
+                false,
+                id,
+            );
+            let state = Arc::new(RegistryState {
+                id: id.to_string(),
+                scheme: Scheme::new(false),
+                host: registry.addr.clone(),
+                repo: "test".to_string(),
+                retry_policy: RetryPolicy {
+                    retry_limit,
+                    backoff_base: TEST_BACKOFF_BASE,
+                    backoff_cap: TEST_BACKOFF_CAP,
+                    request_timeout: Duration::ZERO,
+                },
+                skip_verify: false,
+                blob_url_scheme: String::new(),
+                blob_redirected_host: String::new(),
+                cached_auth_using_http_get: Default::default(),
+                cached_auth: Default::default(),
+                cached_config_auth: Default::default(),
+                cached_redirect: Default::default(),
+                token_refresh_at: ArcSwapOption::new(None),
+                cached_bearer_auth: ArcSwapOption::new(None),
+            });
+            TestReader(RegistryReader {
+                blob_id: "fake-blob".to_string(),
+                request,
+                state,
+                metrics: BackendMetrics::new(id, "registry"),
+                first: First::new(),
+            })
+        }
+
+        /// A `RegistryReader` that shuts down its connection and releases its metrics when dropped.
+        struct TestReader(RegistryReader);
+
+        impl std::ops::Deref for TestReader {
+            type Target = RegistryReader;
+            fn deref(&self) -> &RegistryReader {
+                &self.0
+            }
+        }
+
+        impl Drop for TestReader {
+            fn drop(&mut self) {
+                self.0.request.shutdown();
+                let _ = self.0.metrics.release();
+            }
+        }
+
+        /// Answers the first `n` requests with `first`, and the rest with `rest`.
+        fn first_n<A, B>(n: usize, first: A, rest: B) -> impl Fn(&ScriptedRequest) -> String
+        where
+            A: Fn(&ScriptedRequest) -> String,
+            B: Fn(&ScriptedRequest) -> String,
+        {
+            let count = std::sync::atomic::AtomicUsize::new(0);
+            move |req| {
+                if count.fetch_add(1, Ordering::SeqCst) < n {
+                    first(req)
+                } else {
+                    rest(req)
+                }
+            }
+        }
+
+        #[test]
+        fn test_read_fails_fast_on_404_and_403() {
+            for (status, id) in [
+                ("404 Not Found", "/test-read-fails-fast-404"),
+                ("403 Forbidden", "/test-read-fails-fast-403"),
+            ] {
+                let registry = ScriptedRegistry::start(move |_| http_response(status, &[], ""));
+                let reader = scripted_reader(id, &registry, 8);
+                let mut buf = [0u8; 16];
+                let err = reader.read(&mut buf, 0).unwrap_err();
+                assert_eq!(err.classify(), ErrorClass::FailFast, "{status}");
+                assert_eq!(registry.requests().len(), 1, "{status}");
+            }
+        }
+
+        #[test]
+        fn test_token_fetch_429_is_rate_limited() {
+            let registry = ScriptedRegistry::start(|req| {
+                if req.path.starts_with("/token") {
+                    too_many_requests(Some("1"))
+                } else {
+                    unauthorized(&req.addr)
+                }
+            });
+            let reader = scripted_reader("/test-token-fetch-429", &registry, 0);
+            let mut buf = [0u8; 16];
+            let err = reader.try_read(&mut buf, 0).unwrap_err();
+            assert_eq!(
+                err.classify(),
+                ErrorClass::RateLimited {
+                    host: Some(registry.host()),
+                    retry_after: Some(Duration::from_secs(1)),
+                }
+            );
+            // The 429 to the POST isn't followed by a GET.
+            let tokens = registry
+                .requests()
+                .iter()
+                .filter(|p| p.starts_with("/token"))
+                .count();
+            assert_eq!(tokens, 1);
+        }
+
+        #[test]
+        fn test_read_retries_5xx_retry_limit_times_with_backoff() {
+            let registry =
+                ScriptedRegistry::start(|_| http_response("503 Service Unavailable", &[], ""));
+            let reader = scripted_reader("/test-read-retries-5xx", &registry, 3);
             let mut buf = [0u8; 16];
             let err = reader.read(&mut buf, 0).unwrap_err();
-            assert_eq!(err.classify(), ErrorClass::FailFast, "{status}");
-            assert_eq!(registry.requests().len(), 1, "{status}");
+            assert_eq!(err.classify(), ErrorClass::Transient);
+            let times = registry.request_times();
+            assert_eq!(times.len(), 4);
+            assert_backoff(&times, reader.retry_policy(), false);
         }
-    }
 
-    #[test]
-    fn test_token_fetch_429_is_rate_limited() {
-        let registry = ScriptedRegistry::start(|req| {
-            if req.path.starts_with("/token") {
-                too_many_requests(Some("1"))
-            } else {
-                unauthorized(&req.addr)
-            }
-        });
-        let reader = scripted_reader("/test-token-fetch-429", &registry, 0);
-        let mut buf = [0u8; 16];
-        let err = reader.try_read(&mut buf, 0).unwrap_err();
-        assert_eq!(
-            err.classify(),
-            ErrorClass::RateLimited {
-                host: Some(registry.host()),
-                retry_after: Some(Duration::from_secs(1)),
-            }
-        );
-        // The 429 to the POST isn't followed by a GET.
-        let tokens = registry
-            .requests()
-            .iter()
-            .filter(|p| p.starts_with("/token"))
-            .count();
-        assert_eq!(tokens, 1);
-    }
+        #[test]
+        fn test_read_honors_retry_after_seconds() {
+            let registry = ScriptedRegistry::start(first_n(
+                1,
+                |_| too_many_requests(Some("1")),
+                |_| blob_ok(),
+            ));
+            let reader = scripted_reader("/test-read-retry-after-seconds", &registry, 3);
+            let mut buf = [0u8; 16];
+            assert_eq!(reader.read(&mut buf, 0).unwrap(), 16);
+            assert_eq!(&buf, BLOB.as_bytes());
 
-    #[test]
-    fn test_read_retries_5xx_retry_limit_times_with_backoff() {
-        let registry =
-            ScriptedRegistry::start(|_| http_response("503 Service Unavailable", &[], ""));
-        let reader = scripted_reader("/test-read-retries-5xx", &registry, 3);
-        let mut buf = [0u8; 16];
-        let err = reader.read(&mut buf, 0).unwrap_err();
-        assert_eq!(err.classify(), ErrorClass::Transient);
-        let times = registry.request_times();
-        assert_eq!(times.len(), 4);
-        assert_backoff(&times, reader.retry_policy(), false);
-    }
-
-    #[test]
-    fn test_read_honors_retry_after_seconds() {
-        let registry =
-            ScriptedRegistry::start(first_n(1, |_| too_many_requests(Some("1")), |_| blob_ok()));
-        let reader = scripted_reader("/test-read-retry-after-seconds", &registry, 3);
-        let mut buf = [0u8; 16];
-        assert_eq!(reader.read(&mut buf, 0).unwrap(), 16);
-        assert_eq!(&buf, BLOB.as_bytes());
-
-        // The backoff alone would have waited at most TEST_BACKOFF_BASE.
-        let times = registry.request_times();
-        assert_eq!(times.len(), 2);
-        let wait = times[1] - times[0];
-        assert!(
-            wait >= Duration::from_secs(1) && wait < Duration::from_millis(1500),
-            "{wait:?}"
-        );
-    }
-
-    #[test]
-    fn test_read_honors_retry_after_date() {
-        let retry_after = |_: &ScriptedRequest| {
-            // HTTP dates have a resolution of a second, so this is 1-2 s away.
-            let date = httpdate::fmt_http_date(SystemTime::now() + Duration::from_secs(2));
-            too_many_requests(Some(&date))
-        };
-        let registry = ScriptedRegistry::start(first_n(1, retry_after, |_| blob_ok()));
-        let reader = scripted_reader("/test-read-retry-after-date", &registry, 3);
-        let mut buf = [0u8; 16];
-        assert_eq!(reader.read(&mut buf, 0).unwrap(), 16);
-
-        let times = registry.request_times();
-        assert_eq!(times.len(), 2);
-        let wait = times[1] - times[0];
-        assert!(
-            wait >= Duration::from_millis(900) && wait < Duration::from_millis(2500),
-            "{wait:?}"
-        );
-    }
-
-    #[test]
-    fn test_token_fetch_429_is_retried_with_backoff() {
-        let token = first_n(
-            2,
-            |_| too_many_requests(None),
-            |_| {
-                let body = r#"{"token":"fake-token","expires_in":3600}"#;
-                http_response("200 OK", &[("Content-Type", "application/json")], body)
-            },
-        );
-        let registry = ScriptedRegistry::start(move |req| {
-            if req.path.starts_with("/token") {
-                token(req)
-            } else if req.auth == "Bearer fake-token" {
-                blob_ok()
-            } else {
-                unauthorized(&req.addr)
-            }
-        });
-        let reader = scripted_reader("/test-token-fetch-429-retried", &registry, 3);
-        let mut buf = [0u8; 16];
-        assert_eq!(reader.read(&mut buf, 0).unwrap(), 16);
-        assert_eq!(&buf, BLOB.as_bytes());
-
-        let log = registry.log.lock().unwrap().clone();
-        let token_times: Vec<_> = log
-            .iter()
-            .filter(|(_, p)| p.starts_with("/token"))
-            .map(|(t, _)| *t)
-            .collect();
-        assert_eq!(token_times.len(), 3);
-        assert_backoff(&token_times, reader.retry_policy(), true);
-    }
-
-    fn read_blob_16(reader: &RegistryReader) -> BackendResult<Vec<u8>> {
-        let mut buf = vec![0u8; 16];
-        reader.read(&mut buf, 0).map(|_| buf)
-    }
-
-    /// Answers 429 with `retry_after` to the requests in the first `window` after the first
-    /// request, and the blob to later ones.
-    fn rate_limited_for(
-        window: Duration,
-        retry_after: Option<&'static str>,
-    ) -> impl Fn(&ScriptedRequest) -> String {
-        let start = Mutex::new(None);
-        move |_| {
-            let start = *start
-                .lock()
-                .unwrap()
-                .get_or_insert_with(std::time::Instant::now);
-            if start.elapsed() < window {
-                too_many_requests(retry_after)
-            } else {
-                blob_ok()
-            }
-        }
-    }
-
-    fn metric(reader: &RegistryReader, name: &str) -> serde_json::Value {
-        serde_json::to_value(reader.metrics.as_ref()).unwrap()[name].clone()
-    }
-
-    #[test]
-    fn test_concurrent_reads_share_host_hold() {
-        let window = Duration::from_millis(1500);
-        let registry = ScriptedRegistry::start(rate_limited_for(window, Some("2")));
-        // Readers of separate backends, which share only the host.
-        let readers: Vec<_> = (0..8)
-            .map(|i| scripted_reader(&format!("/test-shared-hold-{i}"), &registry, 3))
-            .collect();
-
-        thread::scope(|scope| {
-            let mut reads = vec![scope.spawn(|| read_blob_16(&readers[0]))];
-            // Start the other reads once the first has got its 429 and holds the host.
-            while crate::backend::hold::HOST_HOLDS
-                .remaining(&registry.host())
-                .is_none()
-            {
-                thread::sleep(Duration::from_millis(5));
-            }
-            for reader in &readers[1..] {
-                reads.push(scope.spawn(move || read_blob_16(reader)));
-            }
-            for read in reads {
-                assert_eq!(read.join().unwrap().unwrap(), BLOB.as_bytes());
-            }
-        });
-
-        // Only the first read sent a request while the registry rate limited; every read sent
-        // one request once the hold ended.
-        let times = registry.request_times();
-        assert_eq!(times.len(), 9);
-        let in_window = times.iter().filter(|t| **t - times[0] < window).count();
-        assert_eq!(in_window, 1);
-        for t in &times[1..] {
-            let wait = *t - times[0];
+            // The backoff alone would have waited at most TEST_BACKOFF_BASE.
+            let times = registry.request_times();
+            assert_eq!(times.len(), 2);
+            let wait = times[1] - times[0];
             assert!(
-                wait >= Duration::from_secs(2) && wait < Duration::from_millis(2600),
+                wait >= Duration::from_secs(1) && wait < Duration::from_millis(1500),
                 "{wait:?}"
             );
         }
 
-        assert_eq!(metric(&readers[0], "read_rate_limited"), 1);
-        for reader in &readers {
-            assert_eq!(metric(reader, "read_hold_waits"), 1);
+        #[test]
+        fn test_read_honors_retry_after_date() {
+            let retry_after = |_: &ScriptedRequest| {
+                // HTTP dates have a resolution of a second, so this is 1-2 s away.
+                let date = httpdate::fmt_http_date(SystemTime::now() + Duration::from_secs(2));
+                too_many_requests(Some(&date))
+            };
+            let registry = ScriptedRegistry::start(first_n(1, retry_after, |_| blob_ok()));
+            let reader = scripted_reader("/test-read-retry-after-date", &registry, 3);
+            let mut buf = [0u8; 16];
+            assert_eq!(reader.read(&mut buf, 0).unwrap(), 16);
+
+            let times = registry.request_times();
+            assert_eq!(times.len(), 2);
+            let wait = times[1] - times[0];
+            assert!(
+                wait >= Duration::from_millis(900) && wait < Duration::from_millis(2500),
+                "{wait:?}"
+            );
         }
-        for reader in &readers[1..] {
-            assert_eq!(metric(reader, "read_rate_limited"), 0);
-        }
-    }
 
-    #[test]
-    fn test_concurrent_reads_succeed_after_429_window() {
-        // Shorter than the shortest the backoff can wait over the retries (270 ms).
-        let window = Duration::from_millis(200);
-        let registry = ScriptedRegistry::start(rate_limited_for(window, None));
-        let readers: Vec<_> = (0..4)
-            .map(|i| scripted_reader(&format!("/test-429-window-{i}"), &registry, 8))
-            .collect();
-
-        let start = std::time::Instant::now();
-        thread::scope(|scope| {
-            let reads: Vec<_> = readers
-                .iter()
-                .map(|reader| scope.spawn(move || read_blob_16(reader)))
-                .collect();
-            for read in reads {
-                assert_eq!(read.join().unwrap().unwrap(), BLOB.as_bytes());
-            }
-        });
-
-        // A read waits at most the sum of its backoffs plus a hold's jitter per retry.
-        let policy = readers[0].retry_policy();
-        let bound: Duration = (0..8)
-            .map(|n| policy.max_backoff(n) + policy.max_backoff(n) / 4)
-            .sum();
-        let elapsed = start.elapsed();
-        assert!(elapsed < bound + Duration::from_millis(500), "{elapsed:?}");
-    }
-
-    #[test]
-    fn test_read_gives_up_after_retry_limit_429s() {
-        let registry = ScriptedRegistry::start(|_| too_many_requests(None));
-        let reader = scripted_reader("/test-429-retry-limit", &registry, 3);
-        let err = read_blob_16(&reader).unwrap_err();
-        assert!(matches!(err.classify(), ErrorClass::RateLimited { .. }));
-
-        let times = registry.request_times();
-        assert_eq!(times.len(), 4);
-        assert_backoff(&times, reader.retry_policy(), true);
-        assert_eq!(metric(&reader, "read_rate_limited"), 4);
-        assert_eq!(metric(&reader, "read_hold_waits"), 3);
-    }
-
-    #[test]
-    fn test_prefetch_gives_up_on_429() {
-        let registry = ScriptedRegistry::start(|_| too_many_requests(None));
-        let reader = scripted_reader("/test-prefetch-429", &registry, 8);
-        let mut buf = [0u8; 16];
-        let err = reader
-            .read_with_source(&mut buf, 0, RequestSource::Prefetch)
-            .unwrap_err();
-        assert!(matches!(err.classify(), ErrorClass::RateLimited { .. }));
-        assert_eq!(registry.requests().len(), 1);
-        // The 429 holds the host for other reads all the same.
-        assert!(crate::backend::hold::HOST_HOLDS
-            .remaining(&registry.host())
-            .is_some());
-    }
-
-    #[test]
-    fn test_prefetch_gives_up_on_held_host() {
-        let registry = ScriptedRegistry::start(|_| blob_ok());
-        let reader = scripted_reader("/test-prefetch-held-host", &registry, 8);
-        crate::backend::hold::HOST_HOLDS.hold(
-            &registry.host(),
-            std::time::Instant::now() + Duration::from_secs(30),
-        );
-
-        let start = std::time::Instant::now();
-        let mut buf = [0u8; 16];
-        let err = reader
-            .read_with_source(&mut buf, 0, RequestSource::Prefetch)
-            .unwrap_err();
-        assert_eq!(err.classify(), ErrorClass::HostHeld);
-        assert!(start.elapsed() < Duration::from_millis(100));
-        assert!(registry.requests().is_empty());
-    }
-
-    #[test]
-    fn test_prefetch_token_fetch_gives_up_on_held_auth_host() {
-        // The auth server is a separate host from the registry, and it is held.
-        let auth = ScriptedRegistry::start(|_| {
-            let body = r#"{"token":"fake-token","expires_in":3600}"#;
-            http_response("200 OK", &[("Content-Type", "application/json")], body)
-        });
-        let auth_addr = auth.host();
-        let registry = ScriptedRegistry::start(move |_| unauthorized(&auth_addr));
-        let reader = scripted_reader("/test-prefetch-held-auth-host", &registry, 8);
-        crate::backend::hold::HOST_HOLDS.hold(
-            &auth.host(),
-            std::time::Instant::now() + Duration::from_secs(30),
-        );
-
-        let mut buf = [0u8; 16];
-        let err = reader
-            .read_with_source(&mut buf, 0, RequestSource::Prefetch)
-            .unwrap_err();
-        assert_eq!(err.classify(), ErrorClass::HostHeld);
-        assert_eq!(registry.requests().len(), 1);
-        assert!(auth.requests().is_empty());
-    }
-
-    /// Reads chunk 0 through `map` the way the blob cache does: wait for an in-flight read of
-    /// it, and fetch it from `reader` if there is none or the wait times out.
-    fn cached_read(
-        map: &crate::cache::state::BlobStateMap<crate::cache::state::IndexedChunkMap, u32>,
-        reader: &RegistryReader,
-    ) {
-        use crate::cache::state::ChunkMap;
-        let chunk = crate::test::MockChunkInfo::new();
-        match map.check_ready_and_mark_pending(&chunk) {
-            Ok(true) => {}
-            Ok(false) => {
-                read_blob_16(reader).unwrap();
-                map.set_ready_and_clear_pending(&chunk).unwrap();
-            }
-            Err(crate::StorageError::Timeout) => {
-                read_blob_16(reader).unwrap();
-            }
-            Err(e) => panic!("{e:?}"),
-        }
-    }
-
-    /// Two reads of one chunk while the host is held for longer than
-    /// `SINGLE_INFLIGHT_WAIT_TIMEOUT`, the first by a prefetch if `prefetch`. Returns the number
-    /// of requests sent.
-    fn concurrent_reads_of_held_chunk(id: &str, prefetch: bool) -> usize {
-        use crate::cache::state::{BlobStateMap, ChunkMap, IndexedChunkMap, PrefetchOwner};
-
-        let registry = ScriptedRegistry::start(|_| blob_ok());
-        let reader = scripted_reader(id, &registry, 8);
-        let tmp_file = vmm_sys_util::tempfile::TempFile::new().unwrap();
-        let map = BlobStateMap::from(
-            IndexedChunkMap::new(tmp_file.as_path().to_str().unwrap(), 1, true).unwrap(),
-        )
-        .with_max_inflight_wait(reader.retry_policy().max_read_time());
-        crate::backend::hold::HOST_HOLDS.hold(
-            &registry.host(),
-            std::time::Instant::now() + Duration::from_millis(2500),
-        );
-
-        thread::scope(|scope| {
-            let first = scope.spawn(|| {
-                let _owner = PrefetchOwner::enter(prefetch);
-                if prefetch {
-                    // A prefetch doesn't send to a held host: it waits out the hold here, as
-                    // a slow prefetch would, before fetching.
-                    let chunk = crate::test::MockChunkInfo::new();
-                    assert!(!map.check_ready_and_mark_pending(&chunk).unwrap());
-                    thread::sleep(Duration::from_millis(2600));
-                    read_blob_16(&reader).unwrap();
-                    map.set_ready_and_clear_pending(&chunk).unwrap();
+        #[test]
+        fn test_token_fetch_429_is_retried_with_backoff() {
+            let token = first_n(
+                2,
+                |_| too_many_requests(None),
+                |_| {
+                    let body = r#"{"token":"fake-token","expires_in":3600}"#;
+                    http_response("200 OK", &[("Content-Type", "application/json")], body)
+                },
+            );
+            let registry = ScriptedRegistry::start(move |req| {
+                if req.path.starts_with("/token") {
+                    token(req)
+                } else if req.auth == "Bearer fake-token" {
+                    blob_ok()
                 } else {
-                    cached_read(&map, &reader);
+                    unauthorized(&req.addr)
                 }
             });
-            while !map.is_pending(&crate::test::MockChunkInfo::new()).unwrap() {
-                thread::sleep(Duration::from_millis(5));
+            let reader = scripted_reader("/test-token-fetch-429-retried", &registry, 3);
+            let mut buf = [0u8; 16];
+            assert_eq!(reader.read(&mut buf, 0).unwrap(), 16);
+            assert_eq!(&buf, BLOB.as_bytes());
+
+            let log = registry.log.lock().unwrap().clone();
+            let token_times: Vec<_> = log
+                .iter()
+                .filter(|(_, p)| p.starts_with("/token"))
+                .map(|(t, _)| *t)
+                .collect();
+            assert_eq!(token_times.len(), 3);
+            assert_backoff(&token_times, reader.retry_policy(), true);
+        }
+
+        fn read_blob_16(reader: &RegistryReader) -> BackendResult<Vec<u8>> {
+            let mut buf = vec![0u8; 16];
+            reader.read(&mut buf, 0).map(|_| buf)
+        }
+
+        /// Answers 429 with `retry_after` to the requests in the first `window` after the first
+        /// request, and the blob to later ones.
+        fn rate_limited_for(
+            window: Duration,
+            retry_after: Option<&'static str>,
+        ) -> impl Fn(&ScriptedRequest) -> String {
+            let start = Mutex::new(None);
+            move |_| {
+                let start = *start
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(std::time::Instant::now);
+                if start.elapsed() < window {
+                    too_many_requests(retry_after)
+                } else {
+                    blob_ok()
+                }
             }
-            let second = scope.spawn(|| cached_read(&map, &reader));
-            first.join().unwrap();
-            second.join().unwrap();
-        });
-        registry.requests().len()
-    }
+        }
 
-    #[test]
-    fn test_concurrent_reads_of_held_chunk_send_one_request() {
-        assert_eq!(
-            concurrent_reads_of_held_chunk("/test-held-chunk-read", false),
-            1
-        );
-    }
+        fn metric(reader: &RegistryReader, name: &str) -> serde_json::Value {
+            serde_json::to_value(reader.metrics.as_ref()).unwrap()[name].clone()
+        }
 
-    #[test]
-    fn test_read_of_chunk_prefetch_holds_past_timeout_fetches_it_too() {
-        // As before, a read waits SINGLE_INFLIGHT_WAIT_TIMEOUT for a prefetch, then fetches.
-        assert_eq!(
-            concurrent_reads_of_held_chunk("/test-held-chunk-prefetch", true),
-            2
-        );
-    }
+        #[test]
+        fn test_concurrent_reads_share_host_hold() {
+            let window = Duration::from_millis(1500);
+            let registry = ScriptedRegistry::start(rate_limited_for(window, Some("2")));
+            // Readers of separate backends, which share only the host.
+            let readers: Vec<_> = (0..8)
+                .map(|i| scripted_reader(&format!("/test-shared-hold-{i}"), &registry, 3))
+                .collect();
 
-    #[test]
-    fn test_read_retries_408() {
-        let registry = ScriptedRegistry::start(first_n(
-            2,
-            |_| http_response("408 Request Timeout", &[], ""),
-            |_| blob_ok(),
-        ));
-        let reader = scripted_reader("/test-read-retries-408", &registry, 3);
-        assert_eq!(read_blob_16(&reader).unwrap(), BLOB.as_bytes());
-        let times = registry.request_times();
-        assert_eq!(times.len(), 3);
-        assert_backoff(&times, reader.retry_policy(), false);
+            thread::scope(|scope| {
+                let mut reads = vec![scope.spawn(|| read_blob_16(&readers[0]))];
+                // Start the other reads once the first has got its 429 and holds the host.
+                while crate::backend::hold::HOST_HOLDS
+                    .remaining(&registry.host())
+                    .is_none()
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                for reader in &readers[1..] {
+                    reads.push(scope.spawn(move || read_blob_16(reader)));
+                }
+                for read in reads {
+                    assert_eq!(read.join().unwrap().unwrap(), BLOB.as_bytes());
+                }
+            });
+
+            // Only the first read sent a request while the registry rate limited; every read sent
+            // one request once the hold ended.
+            let times = registry.request_times();
+            assert_eq!(times.len(), 9);
+            let in_window = times.iter().filter(|t| **t - times[0] < window).count();
+            assert_eq!(in_window, 1);
+            for t in &times[1..] {
+                let wait = *t - times[0];
+                assert!(
+                    wait >= Duration::from_secs(2) && wait < Duration::from_millis(2600),
+                    "{wait:?}"
+                );
+            }
+
+            assert_eq!(metric(&readers[0], "read_rate_limited"), 1);
+            for reader in &readers {
+                assert_eq!(metric(reader, "read_hold_waits"), 1);
+            }
+            for reader in &readers[1..] {
+                assert_eq!(metric(reader, "read_rate_limited"), 0);
+            }
+        }
+
+        #[test]
+        fn test_concurrent_reads_succeed_after_429_window() {
+            // Shorter than the shortest the backoff can wait over the retries (270 ms).
+            let window = Duration::from_millis(200);
+            let registry = ScriptedRegistry::start(rate_limited_for(window, None));
+            let readers: Vec<_> = (0..4)
+                .map(|i| scripted_reader(&format!("/test-429-window-{i}"), &registry, 8))
+                .collect();
+
+            let start = std::time::Instant::now();
+            thread::scope(|scope| {
+                let reads: Vec<_> = readers
+                    .iter()
+                    .map(|reader| scope.spawn(move || read_blob_16(reader)))
+                    .collect();
+                for read in reads {
+                    assert_eq!(read.join().unwrap().unwrap(), BLOB.as_bytes());
+                }
+            });
+
+            // A read waits at most the sum of its backoffs plus a hold's jitter per retry.
+            let policy = readers[0].retry_policy();
+            let bound: Duration = (0..8)
+                .map(|n| policy.max_backoff(n) + policy.max_backoff(n) / 4)
+                .sum();
+            let elapsed = start.elapsed();
+            assert!(elapsed < bound + Duration::from_millis(500), "{elapsed:?}");
+        }
+
+        #[test]
+        fn test_read_gives_up_after_retry_limit_429s() {
+            let registry = ScriptedRegistry::start(|_| too_many_requests(None));
+            let reader = scripted_reader("/test-429-retry-limit", &registry, 3);
+            let err = read_blob_16(&reader).unwrap_err();
+            assert!(matches!(err.classify(), ErrorClass::RateLimited { .. }));
+
+            let times = registry.request_times();
+            assert_eq!(times.len(), 4);
+            assert_backoff(&times, reader.retry_policy(), true);
+            assert_eq!(metric(&reader, "read_rate_limited"), 4);
+            assert_eq!(metric(&reader, "read_hold_waits"), 3);
+        }
+
+        #[test]
+        fn test_prefetch_gives_up_on_429() {
+            let registry = ScriptedRegistry::start(|_| too_many_requests(None));
+            let reader = scripted_reader("/test-prefetch-429", &registry, 8);
+            let mut buf = [0u8; 16];
+            let err = reader
+                .read_with_source(&mut buf, 0, RequestSource::Prefetch)
+                .unwrap_err();
+            assert!(matches!(err.classify(), ErrorClass::RateLimited { .. }));
+            assert_eq!(registry.requests().len(), 1);
+            // The 429 holds the host for other reads all the same.
+            assert!(crate::backend::hold::HOST_HOLDS
+                .remaining(&registry.host())
+                .is_some());
+        }
+
+        #[test]
+        fn test_prefetch_gives_up_on_held_host() {
+            let registry = ScriptedRegistry::start(|_| blob_ok());
+            let reader = scripted_reader("/test-prefetch-held-host", &registry, 8);
+            crate::backend::hold::HOST_HOLDS.hold(
+                &registry.host(),
+                std::time::Instant::now() + Duration::from_secs(30),
+            );
+
+            let start = std::time::Instant::now();
+            let mut buf = [0u8; 16];
+            let err = reader
+                .read_with_source(&mut buf, 0, RequestSource::Prefetch)
+                .unwrap_err();
+            assert_eq!(err.classify(), ErrorClass::HostHeld);
+            assert!(start.elapsed() < Duration::from_millis(100));
+            assert!(registry.requests().is_empty());
+        }
+
+        #[test]
+        fn test_prefetch_token_fetch_gives_up_on_held_auth_host() {
+            // The auth server is a separate host from the registry, and it is held.
+            let auth = ScriptedRegistry::start(|_| {
+                let body = r#"{"token":"fake-token","expires_in":3600}"#;
+                http_response("200 OK", &[("Content-Type", "application/json")], body)
+            });
+            let auth_addr = auth.host();
+            let registry = ScriptedRegistry::start(move |_| unauthorized(&auth_addr));
+            let reader = scripted_reader("/test-prefetch-held-auth-host", &registry, 8);
+            crate::backend::hold::HOST_HOLDS.hold(
+                &auth.host(),
+                std::time::Instant::now() + Duration::from_secs(30),
+            );
+
+            let mut buf = [0u8; 16];
+            let err = reader
+                .read_with_source(&mut buf, 0, RequestSource::Prefetch)
+                .unwrap_err();
+            assert_eq!(err.classify(), ErrorClass::HostHeld);
+            assert_eq!(registry.requests().len(), 1);
+            assert!(auth.requests().is_empty());
+        }
+
+        /// Reads chunk 0 through `map` the way the blob cache does: wait for an in-flight read of
+        /// it, and fetch it from `reader` if there is none or the wait times out.
+        fn cached_read(
+            map: &crate::cache::state::BlobStateMap<crate::cache::state::IndexedChunkMap, u32>,
+            reader: &RegistryReader,
+        ) {
+            use crate::cache::state::ChunkMap;
+            let chunk = crate::test::MockChunkInfo::new();
+            match map.check_ready_and_mark_pending(&chunk) {
+                Ok(true) => {}
+                Ok(false) => {
+                    read_blob_16(reader).unwrap();
+                    map.set_ready_and_clear_pending(&chunk).unwrap();
+                }
+                Err(crate::StorageError::Timeout) => {
+                    read_blob_16(reader).unwrap();
+                }
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+
+        /// Two reads of one chunk while the host is held for longer than
+        /// `SINGLE_INFLIGHT_WAIT_TIMEOUT`, the first by a prefetch if `prefetch`. Returns the number
+        /// of requests sent.
+        fn concurrent_reads_of_held_chunk(id: &str, prefetch: bool) -> usize {
+            use crate::cache::state::{BlobStateMap, ChunkMap, IndexedChunkMap, PrefetchOwner};
+
+            let registry = ScriptedRegistry::start(|_| blob_ok());
+            let reader = scripted_reader(id, &registry, 8);
+            let tmp_file = vmm_sys_util::tempfile::TempFile::new().unwrap();
+            let map = BlobStateMap::from(
+                IndexedChunkMap::new(tmp_file.as_path().to_str().unwrap(), 1, true).unwrap(),
+            )
+            .with_max_inflight_wait(reader.retry_policy().max_read_time());
+            crate::backend::hold::HOST_HOLDS.hold(
+                &registry.host(),
+                std::time::Instant::now() + Duration::from_millis(2500),
+            );
+
+            thread::scope(|scope| {
+                let first = scope.spawn(|| {
+                    let _owner = PrefetchOwner::enter(prefetch);
+                    if prefetch {
+                        // A prefetch doesn't send to a held host: it waits out the hold here, as
+                        // a slow prefetch would, before fetching.
+                        let chunk = crate::test::MockChunkInfo::new();
+                        assert!(!map.check_ready_and_mark_pending(&chunk).unwrap());
+                        thread::sleep(Duration::from_millis(2600));
+                        read_blob_16(&reader).unwrap();
+                        map.set_ready_and_clear_pending(&chunk).unwrap();
+                    } else {
+                        cached_read(&map, &reader);
+                    }
+                });
+                while !map.is_pending(&crate::test::MockChunkInfo::new()).unwrap() {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let second = scope.spawn(|| cached_read(&map, &reader));
+                first.join().unwrap();
+                second.join().unwrap();
+            });
+            registry.requests().len()
+        }
+
+        #[test]
+        fn test_concurrent_reads_of_held_chunk_send_one_request() {
+            assert_eq!(
+                concurrent_reads_of_held_chunk("/test-held-chunk-read", false),
+                1
+            );
+        }
+
+        #[test]
+        fn test_read_of_chunk_prefetch_holds_past_timeout_fetches_it_too() {
+            // As before, a read waits SINGLE_INFLIGHT_WAIT_TIMEOUT for a prefetch, then fetches.
+            assert_eq!(
+                concurrent_reads_of_held_chunk("/test-held-chunk-prefetch", true),
+                2
+            );
+        }
+
+        #[test]
+        fn test_read_retries_408() {
+            let registry = ScriptedRegistry::start(first_n(
+                2,
+                |_| http_response("408 Request Timeout", &[], ""),
+                |_| blob_ok(),
+            ));
+            let reader = scripted_reader("/test-read-retries-408", &registry, 3);
+            assert_eq!(read_blob_16(&reader).unwrap(), BLOB.as_bytes());
+            let times = registry.request_times();
+            assert_eq!(times.len(), 3);
+            assert_backoff(&times, reader.retry_policy(), false);
+        }
     }
 }

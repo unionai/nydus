@@ -1,6 +1,7 @@
 # Tests Miri can't run, by reason. Every other test, including new ones, runs under Miri and must pass.
 #
-# - 11: system calls, sockets or kernel files Miri does not model
+# - 11: system calls, sockets or kernel files Miri does not model, plus the registry tests
+#   in backend::registry::tests::net, which serve registries on local sockets
 # - 18: OpenSSL (crypto and TLS)
 # - 5: SQLite, and a parking_lot_core futex call Miri rejects
 # - 10: too slow under Miri
@@ -9,7 +10,8 @@
 [profile.default-miri]
 default-filter = """
 not (
-    test(=backend::http_proxy::tests::test_head_and_get)
+    test(/^backend::registry::tests::net::/)
+    | test(=backend::http_proxy::tests::test_head_and_get)
     | test(=blob_cache::tests::test_meta_blob)
     | test(=block_device::tests::test_block_device)
     | test(=block_device::tests::test_export)
