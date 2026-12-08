@@ -505,6 +505,14 @@ mod tests {
     // base64 of "old-user:old-password"
     const OLD_AUTH: &str = "b2xkLXVzZXI6b2xkLXBhc3N3b3Jk";
 
+    // The config store is process-wide, and a write clones the whole map and stores it back, so
+    // two tests writing at once can lose each other's entries. The tests that write it take this.
+    static CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_config() -> std::sync::MutexGuard<'static, ()> {
+        CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn auth_config(value: &str) -> Config {
         Config::from([("registry_auth".to_string(), value.to_string())])
     }
@@ -520,6 +528,7 @@ mod tests {
 
     #[test]
     fn test_update_config_stores_for_mounted_id() {
+        let _config = lock_config();
         let id = "/update-config-mounted";
         let resp = update_config(Some(id.to_string()), &auth_config(FAKE_AUTH), |i| i == id);
         assert!(matches!(resp, Ok(ApiResponsePayload::Empty)));
@@ -529,6 +538,7 @@ mod tests {
 
     #[test]
     fn test_update_config_requires_id() {
+        let _config = lock_config();
         // Without an id, the value used to be stored under the empty id, which no backend uses.
         let resp = update_config(None, &auth_config(FAKE_AUTH), |_| true);
         assert!(is_invalid_arguments(resp));
@@ -537,6 +547,7 @@ mod tests {
 
     #[test]
     fn test_update_config_rejects_unmounted_id() {
+        let _config = lock_config();
         let mounted = "/update-config-unmounted-a";
         let unmounted = "/update-config-unmounted-b";
         config::set(mounted, &Keys::RegistryAuth, OLD_AUTH.to_string());
@@ -552,6 +563,7 @@ mod tests {
 
     #[test]
     fn test_update_config_rejects_unknown_key_without_storing_any() {
+        let _config = lock_config();
         let id = "/update-config-unknown-key";
         let mut conf = auth_config(FAKE_AUTH);
         conf.insert("no_such_key".to_string(), "value".to_string());
