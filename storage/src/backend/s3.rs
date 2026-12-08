@@ -167,9 +167,14 @@ impl ObjectStorageState for S3State {
             .map_err(std::io::Error::other)?
             .into_parts();
 
-            for (k, v) in instructions.headers() {
-                let hn = HeaderName::from_str(k).map_err(std::io::Error::other)?;
-                let hv = HeaderValue::from_str(v).map_err(std::io::Error::other)?;
+            let (signed_headers, _) = instructions.into_parts();
+            for header in signed_headers {
+                let hn = HeaderName::from_str(header.name()).map_err(std::io::Error::other)?;
+                let mut hv =
+                    HeaderValue::from_str(header.value()).map_err(std::io::Error::other)?;
+                // Keep the signer's sensitive flag, which hides a value such as
+                // x-amz-security-token, the session token, from the request's debug log.
+                hv.set_sensitive(header.sensitive());
                 headers.insert(hn, hv);
             }
 
@@ -380,6 +385,38 @@ mod tests {
         let authorization = headers.get("Authorization").unwrap();
         println!("{authorization:?}");
         assert!(re.is_match(authorization.to_str().unwrap()));
+    }
+
+    #[test]
+    fn test_s3_state_sign_hides_the_session_token() {
+        let rt = Runtime::new().unwrap();
+        let credential_provider = SharedCredentialsProvider::new(Credentials::new(
+            "test-key",
+            "test-key-secret",
+            Some("fake-session-token".to_string()),
+            None,
+            "test",
+        ));
+        let time_source = Arc::new(MockTimeSource::new(SystemTime::now()));
+        let identity = rt
+            .block_on(RefreshingIdentity::new(credential_provider, time_source))
+            .unwrap();
+        let (state, resource, url) = {
+            let (mut state, resource, url) = get_test_s3_state();
+            state.identity = identity;
+            state.rt = rt;
+            (state, resource, url)
+        };
+        let mut headers = HeaderMap::new();
+        state
+            .sign(Method::GET, &mut headers, &resource, &url)
+            .unwrap();
+
+        let token = headers.get("x-amz-security-token").unwrap();
+        assert_eq!(token.to_str().unwrap(), "fake-session-token");
+        assert!(token.is_sensitive());
+        // The request's debug log prints its headers with {:?}.
+        assert!(!format!("{headers:?}").contains("fake-session-token"));
     }
 
     #[derive(Debug)]
