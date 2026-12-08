@@ -53,7 +53,6 @@ type Provider struct {
 	pushRetryDelay time.Duration
 	localSource    string
 	localTarget    string
-	statusTracker  docker.StatusTracker
 }
 
 // New creates a Provider with optional custom content.Store override.
@@ -85,7 +84,6 @@ func New(root string, hosts remote.HostFunc, cacheSize uint, cacheVersion string
 		chunkSize:      chunkSize,
 		pushRetryCount: 3,
 		pushRetryDelay: 5 * time.Second,
-		statusTracker:  docker.NewInMemoryTracker(),
 	}, nil
 }
 
@@ -137,11 +135,18 @@ func (pvd *Provider) UsePlainHTTP() {
 }
 
 func (pvd *Provider) Resolver(ref string) (remotes.Resolver, error) {
+	return pvd.resolverWithTracker(ref, docker.NewInMemoryTracker())
+}
+
+// resolverWithTracker returns a resolver for ref that records push status in tracker. The
+// tracker keys status by descriptor only, not by repository, so a tracker shared between pushes
+// to different repositories would skip the second push's uploads.
+func (pvd *Provider) resolverWithTracker(ref string, tracker docker.StatusTracker) (remotes.Resolver, error) {
 	credFunc, insecure, err := pvd.hosts(ref)
 	if err != nil {
 		return nil, err
 	}
-	return newResolver(insecure, pvd.usePlainHTTP, credFunc, pvd.chunkSize, pvd.statusTracker), nil
+	return newResolver(insecure, pvd.usePlainHTTP, credFunc, pvd.chunkSize, tracker), nil
 }
 
 // Implements the acceleration service Provider Pull
@@ -219,13 +224,14 @@ func (pvd *Provider) Push(ctx context.Context, desc ocispec.Descriptor, ref stri
 	}
 
 	logrus.Infof("pushing target image to %s", ref)
-	if err := pvd.remotePush(ctx, desc, ref); err != nil {
+	tracker, err := pvd.remotePush(ctx, desc, ref)
+	if err != nil {
 		return err
 	}
 
 	// If Subject was set in the manifest, check that it was accepted by the registry.
 	// Otherwise, fall back to tag based
-	status, err := pvd.statusTracker.GetStatus(remotes.MakeRefKey(ctx, desc))
+	status, err := tracker.GetStatus(remotes.MakeRefKey(ctx, desc))
 	if err != nil {
 		return err
 	}
@@ -265,7 +271,8 @@ func (pvd *Provider) pushReferrersIndex(ctx context.Context, referrerDesc ocispe
 		return err
 	}
 
-	return pvd.remotePush(ctx, *desc, ref)
+	_, err = pvd.remotePush(ctx, *desc, ref)
+	return err
 }
 
 func trimTag(ref string) string {
@@ -298,10 +305,13 @@ func (pvd *Provider) localPush(ctx context.Context, desc ocispec.Descriptor, ref
 	return nil
 }
 
-func (pvd *Provider) remotePush(ctx context.Context, desc ocispec.Descriptor, ref string) error {
-	resolver, err := pvd.Resolver(ref)
+// remotePush pushes desc to ref, and returns the status tracker of the push, which only this
+// push uses.
+func (pvd *Provider) remotePush(ctx context.Context, desc ocispec.Descriptor, ref string) (docker.StatusTracker, error) {
+	tracker := docker.NewInMemoryTracker()
+	resolver, err := pvd.resolverWithTracker(ref, tracker)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	rc := &client.RemoteContext{
 		Resolver:                    resolver,
@@ -316,7 +326,7 @@ func (pvd *Provider) remotePush(ctx context.Context, desc ocispec.Descriptor, re
 	if err != nil {
 		logrus.WithError(err).Error("Push failed after all attempts")
 	}
-	return err
+	return tracker, err
 }
 
 func (pvd *Provider) Import(ctx context.Context, reader io.Reader) (images.Image, error) {
