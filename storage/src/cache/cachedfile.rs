@@ -132,6 +132,13 @@ impl FileCacheMeta {
                                 }
                                 return;
                             }
+                            // The backend read already ran out of retries, with backoff: another
+                            // load would only repeat it while holding a blocking thread. Later
+                            // readers reload on their own, after a cooldown.
+                            Err(e) if crate::meta::BackendReadFailed::is(&e) => {
+                                warn!("failed to download blob.meta, {}", e);
+                                break;
+                            }
                             Err(e) => {
                                 info!("temporarily failed to get blob.meta, {}", e);
                                 delayer.delay();
@@ -2364,6 +2371,57 @@ mod tests {
             5,
             "entries_count should be incremented to 5 after multiple successful updates"
         );
+    }
+
+    #[test]
+    fn test_background_meta_load_stops_after_backend_read_fails() {
+        use crate::meta::tests::FailingReader;
+        use nydus_utils::metrics::BackendMetrics;
+        use std::sync::atomic::Ordering;
+        use vmm_sys_util::tempdir::TempDir;
+
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .build()
+                .unwrap(),
+        );
+        let dir = TempDir::new().unwrap();
+        let blob_file = dir.as_path().join("blob").display().to_string();
+        let mut blob_info = BlobInfo::new(
+            0,
+            "blob".to_string(),
+            0x16c6000,
+            9839040,
+            RAFS_DEFAULT_CHUNK_SIZE as u32,
+            0xa3,
+            BlobFeatures::ALIGNED | BlobFeatures::INLINED_FS_META | BlobFeatures::CHUNK_INFO_V2,
+        );
+        blob_info.set_blob_meta_info(0, 0xa1290, 0xa1290, compress::Algorithm::None as u32);
+        let reader = Arc::new(FailingReader {
+            metrics: BackendMetrics::new("meta-load-backend-fails", "test"),
+            retry_limit: 0,
+            error: || crate::backend::BackendError::Unsupported("transient".to_string()),
+            attempts: Default::default(),
+        });
+        let meta = FileCacheMeta::new(
+            blob_file,
+            Arc::new(blob_info),
+            Some(reader.clone()),
+            Some(runtime),
+            false,
+            false,
+        )
+        .unwrap();
+
+        let start = Instant::now();
+        while !meta.has_error.load(Ordering::Acquire) {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // One load: its read and the 3 retries a metadata read gets, not 5 loads of them.
+        assert_eq!(reader.attempts.load(Ordering::SeqCst), 4);
+        reader.metrics.release().unwrap();
     }
 
     #[test]

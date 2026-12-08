@@ -80,6 +80,26 @@ const BLOB_TOC_FILE_SUFFIX: &str = "blob.toc";
 /// Fewest retries a read of blob metadata gets, whatever the backend's `retry_limit`.
 const BLOB_METADATA_MIN_RETRIES: u8 = 3;
 
+/// The error of a metadata load whose backend read failed after all the retries it gets, which
+/// another load would only repeat.
+#[derive(Debug)]
+pub(crate) struct BackendReadFailed(String);
+
+impl std::fmt::Display for BackendReadFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for BackendReadFailed {}
+
+impl BackendReadFailed {
+    /// Returns true if a metadata load failed with `e` because its backend read failed.
+    pub(crate) fn is(e: &std::io::Error) -> bool {
+        e.get_ref().is_some_and(|e| e.is::<BackendReadFailed>())
+    }
+}
+
 /// On disk format for blob compression context table header.
 ///
 /// Blob compression context table contains compression information for all chunks in the blob.
@@ -758,11 +778,11 @@ impl BlobCompressionContextInfo {
         let read_size = reader
             .read_all_with_policy(&mut raw_data, blob_info.meta_ci_offset(), policy)
             .map_err(|e| {
-                eio!(format!(
+                std::io::Error::other(BackendReadFailed(format!(
                     "failed to read metadata for blob {} from backend, {}",
                     blob_info.blob_id(),
                     e
-                ))
+                )))
             })?;
 
         if read_size != expected_raw_size {
@@ -2075,11 +2095,11 @@ pub(crate) mod tests {
     }
 
     /// A reader whose reads all fail with `error()`, and which counts them.
-    struct FailingReader {
-        metrics: Arc<BackendMetrics>,
-        retry_limit: u8,
-        error: fn() -> crate::backend::BackendError,
-        attempts: std::sync::atomic::AtomicUsize,
+    pub(crate) struct FailingReader {
+        pub metrics: Arc<BackendMetrics>,
+        pub retry_limit: u8,
+        pub error: fn() -> crate::backend::BackendError,
+        pub attempts: std::sync::atomic::AtomicUsize,
     }
 
     impl BlobReader for FailingReader {
