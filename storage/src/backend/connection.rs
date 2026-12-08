@@ -26,6 +26,7 @@ use nydus_api::{HttpProxyConfig, OssConfig, ProxyConfig, RegistryConfig, S3Confi
 use url::ParseError;
 
 use crate::backend::hickory::HickoryDnsResolver;
+use crate::backend::ErrorClass;
 
 const HEADER_AUTHORIZATION: &str = "Authorization";
 
@@ -40,15 +41,94 @@ thread_local! {
     pub static LAST_FALLBACK_AT: RefCell<SystemTime> = const { RefCell::new(UNIX_EPOCH) };
 }
 
+/// Longest `Retry-After` honored; a server asking for more gets this.
+pub const RETRY_AFTER_MAX: Duration = Duration::from_secs(60);
+
+/// A response whose HTTP status means the request failed.
+#[derive(Debug)]
+pub struct StatusError {
+    pub status: StatusCode,
+    /// `host:port` of the URL that returned the status, the key of its host's hold.
+    pub host: Option<String>,
+    /// The response's `Retry-After`, at most `RETRY_AFTER_MAX`.
+    pub retry_after: Option<Duration>,
+    pub message: String,
+}
+
+impl StatusError {
+    pub(crate) fn new(
+        status: StatusCode,
+        headers: &HeaderMap,
+        url: Option<&str>,
+        message: String,
+    ) -> Self {
+        StatusError {
+            status,
+            host: url.and_then(host_key),
+            retry_after: parse_retry_after(headers, SystemTime::now()),
+            message,
+        }
+    }
+}
+
+/// Returns the `host:port` of `url`, which keys its host's hold.
+pub fn host_key(url: &str) -> Option<String> {
+    let url = Url::parse(url).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    match url.port_or_known_default() {
+        Some(port) => Some(format!("{host}:{port}")),
+        None => Some(host),
+    }
+}
+
+/// Parses a `Retry-After` header, in seconds or as an HTTP date, clamped to `RETRY_AFTER_MAX`.
+/// A date in the past means no wait.
+pub fn parse_retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    let wait = match value.parse::<u64>() {
+        Ok(secs) => Duration::from_secs(secs),
+        Err(_) => httpdate::parse_http_date(value)
+            .ok()?
+            .duration_since(now)
+            .unwrap_or(Duration::ZERO),
+    };
+    Some(wait.min(RETRY_AFTER_MAX))
+}
+
 /// Error codes related to network communication.
 #[derive(Debug)]
 pub enum ConnectionError {
     Disconnected,
     ErrorWithMsg(String),
+    /// The server answered with a failure status.
+    Status(StatusError),
     Common(reqwest::Error),
     Format(reqwest::Error),
     Url(String, ParseError),
     Scheme(String),
+}
+
+impl ConnectionError {
+    /// How a read that failed with this error should be retried.
+    pub fn classify(&self) -> ErrorClass {
+        match self {
+            ConnectionError::Disconnected
+            | ConnectionError::Url(..)
+            | ConnectionError::Scheme(_) => ErrorClass::FailFast,
+            ConnectionError::Status(e) if e.status == StatusCode::TOO_MANY_REQUESTS => {
+                ErrorClass::RateLimited {
+                    host: e.host.clone(),
+                    retry_after: e.retry_after,
+                }
+            }
+            ConnectionError::Status(e) if e.status.is_client_error() => ErrorClass::FailFast,
+            _ => ErrorClass::Transient,
+        }
+    }
 }
 
 impl fmt::Display for ConnectionError {
@@ -56,6 +136,9 @@ impl fmt::Display for ConnectionError {
         match self {
             ConnectionError::Disconnected => write!(f, "network connection disconnected"),
             ConnectionError::ErrorWithMsg(s) => write!(f, "network error, {s}"),
+            ConnectionError::Status(e) => {
+                write!(f, "network error, HTTP {}, {}", e.status, e.message)
+            }
             ConnectionError::Common(e) => write!(f, "network error, {e}"),
             ConnectionError::Format(e) => write!(f, "{e}"),
             ConnectionError::Url(s, e) => write!(f, "failed to parse URL {s}, {e}"),
@@ -283,8 +366,14 @@ pub(crate) fn respond(resp: Response, catch_status: bool) -> ConnectionResult<Re
     if !catch_status || is_success_status(resp.status()) {
         Ok(resp)
     } else {
-        let msg = resp.text().map_err(ConnectionError::Format)?;
-        Err(ConnectionError::ErrorWithMsg(msg))
+        let mut err = StatusError::new(
+            resp.status(),
+            resp.headers(),
+            Some(resp.url().as_str()),
+            String::new(),
+        );
+        err.message = resp.text().map_err(ConnectionError::Format)?;
+        Err(ConnectionError::Status(err))
     }
 }
 
@@ -673,6 +762,112 @@ mod tests {
         assert_eq!(progress.read(&mut buf1).unwrap(), 2);
         assert_eq!(buf1[0], 3);
         assert_eq!(buf1[1], 4);
+    }
+
+    fn headers_with_retry_after(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, value.parse().unwrap());
+        headers
+    }
+
+    #[test]
+    fn test_parse_retry_after_seconds() {
+        let now = SystemTime::now();
+        let parse = |v: &str| parse_retry_after(&headers_with_retry_after(v), now);
+        assert_eq!(parse("7"), Some(Duration::from_secs(7)));
+        assert_eq!(parse(" 0 "), Some(Duration::ZERO));
+        // Clamped to RETRY_AFTER_MAX.
+        assert_eq!(parse("3600"), Some(RETRY_AFTER_MAX));
+        assert_eq!(parse("soon"), None);
+        assert_eq!(parse("-1"), None);
+        assert_eq!(parse_retry_after(&HeaderMap::new(), now), None);
+    }
+
+    #[test]
+    fn test_parse_retry_after_http_date() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let parse = |v: &str| parse_retry_after(&headers_with_retry_after(v), now);
+        let date = |d: Duration| httpdate::fmt_http_date(now + d);
+        assert_eq!(
+            parse(&date(Duration::from_secs(20))),
+            Some(Duration::from_secs(20))
+        );
+        // Clamped to RETRY_AFTER_MAX.
+        assert_eq!(
+            parse(&date(Duration::from_secs(600))),
+            Some(RETRY_AFTER_MAX)
+        );
+        // A date in the past means no wait.
+        assert_eq!(
+            parse(&httpdate::fmt_http_date(now - Duration::from_secs(5))),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(parse("Tue, 32 Foo 2023 00:00:00 GMT"), None);
+    }
+
+    #[test]
+    fn test_host_key() {
+        assert_eq!(
+            host_key("https://US-docker.pkg.dev/v2/x/blobs/sha256:1").as_deref(),
+            Some("us-docker.pkg.dev:443")
+        );
+        assert_eq!(
+            host_key("http://127.0.0.1:5000/v2/").as_deref(),
+            Some("127.0.0.1:5000")
+        );
+        assert_eq!(host_key("not a url"), None);
+    }
+
+    fn status_error(status: u16, retry_after: Option<&str>) -> ConnectionError {
+        let headers = retry_after
+            .map(headers_with_retry_after)
+            .unwrap_or_default();
+        ConnectionError::Status(StatusError::new(
+            StatusCode::from_u16(status).unwrap(),
+            &headers,
+            Some("https://registry.example.com/v2/"),
+            String::new(),
+        ))
+    }
+
+    #[test]
+    fn test_classify() {
+        for status in [400, 401, 403, 404, 405, 416] {
+            assert_eq!(
+                status_error(status, None).classify(),
+                ErrorClass::FailFast,
+                "{status}"
+            );
+        }
+        for status in [500, 502, 503, 504] {
+            assert_eq!(
+                status_error(status, None).classify(),
+                ErrorClass::Transient,
+                "{status}"
+            );
+        }
+        assert_eq!(
+            status_error(429, None).classify(),
+            ErrorClass::RateLimited {
+                host: Some("registry.example.com:443".to_string()),
+                retry_after: None,
+            }
+        );
+        assert_eq!(
+            status_error(429, Some("3")).classify(),
+            ErrorClass::RateLimited {
+                host: Some("registry.example.com:443".to_string()),
+                retry_after: Some(Duration::from_secs(3)),
+            }
+        );
+        assert_eq!(
+            ConnectionError::Disconnected.classify(),
+            ErrorClass::FailFast
+        );
+        assert_eq!(
+            ConnectionError::ErrorWithMsg("timed out".to_string()).classify(),
+            ErrorClass::Transient
+        );
     }
 
     #[test]

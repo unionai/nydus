@@ -24,7 +24,9 @@ use nydus_utils::metrics::BackendMetrics;
 use crate::backend::connection::{Connection, ConnectionConfig, ConnectionError, ReqBody};
 use crate::backend::request;
 use crate::backend::request::is_success_status;
-use crate::backend::{BackendContext, BackendError, BackendResult, BlobBackend, BlobReader};
+use crate::backend::{
+    BackendContext, BackendError, BackendResult, BlobBackend, BlobReader, ErrorClass,
+};
 
 const REGISTRY_CLIENT_ID: &str = "nydus-registry-client";
 const HEADER_AUTHORIZATION: &str = "Authorization";
@@ -98,10 +100,11 @@ fn respond(resp: request::Response, catch_status: bool) -> RegistryResult<reques
     if !catch_status || is_success_status(resp.status()) {
         Ok(resp)
     } else {
-        let msg = resp
+        let mut err = resp.status_error(String::new());
+        err.message = resp
             .text()
             .unwrap_or_else(|e| format!("failed to read response body: {}", e));
-        Err(RegistryError::Request(ConnectionError::ErrorWithMsg(msg)))
+        Err(RegistryError::Request(ConnectionError::Status(err)))
     }
 }
 
@@ -422,7 +425,11 @@ impl RegistryState {
     }
 
     // Request registry authentication server to get bearer token
-    fn get_token(&self, auth: BearerAuth, request: &request::Request) -> Result<TokenResponse> {
+    fn get_token(
+        &self,
+        auth: BearerAuth,
+        request: &request::Request,
+    ) -> RegistryResult<TokenResponse> {
         let http_get = self
             .cached_auth_using_http_get
             .get(&self.host)
@@ -432,6 +439,14 @@ impl RegistryState {
         } else {
             match self.fetch_token(&auth, request, Method::POST) {
                 Ok(resp) => resp,
+                // A GET wouldn't fare better when the auth server rate limited the POST or the
+                // connection is shut down, and it would add to the load.
+                Err(RegistryError::Request(e))
+                    if matches!(e, ConnectionError::Disconnected)
+                        || matches!(e.classify(), ErrorClass::RateLimited { .. }) =>
+                {
+                    return Err(RegistryError::Request(e));
+                }
                 Err(_) => {
                     warn!("retry http GET method to get auth token");
                     let resp = self.fetch_token(&auth, request, Method::GET)?;
@@ -442,8 +457,9 @@ impl RegistryState {
             }
         };
 
-        let ret = TokenResponse::from_resp(resp)
-            .map_err(|e| einval!(format!("failed to get auth token from registry: {:?}", e)))?;
+        let ret = TokenResponse::from_resp(resp).map_err(|e| {
+            RegistryError::Common(format!("failed to get auth token from registry: {:?}", e))
+        })?;
 
         if let Ok(now_timestamp) = SystemTime::now().duration_since(UNIX_EPOCH) {
             let now = now_timestamp.as_secs();
@@ -468,7 +484,7 @@ impl RegistryState {
         auth: &BearerAuth,
         request: &request::Request,
         method: Method,
-    ) -> Result<request::Response> {
+    ) -> RegistryResult<request::Response> {
         let mut headers = HeaderMap::new();
 
         let config_auth = self.get_config_auth();
@@ -500,7 +516,11 @@ impl RegistryState {
                 form.insert("client_id".to_string(), REGISTRY_CLIENT_ID.to_string());
                 body = Some(ReqBody::Form(form));
             }
-            _ => return Err(einval!()),
+            _ => {
+                return Err(RegistryError::Common(format!(
+                    "unsupported auth method {method}"
+                )))
+            }
         }
 
         let mut ctx = BackendContext::default();
@@ -520,13 +540,13 @@ impl RegistryState {
                     "failed to request registry auth server by {:?} method: {:?}",
                     method, e
                 );
-                einval!()
+                request_err_to_registry(e)
             })?;
 
         Ok(token_resp)
     }
 
-    fn get_auth_header(&self, auth: Auth, request: &request::Request) -> Result<String> {
+    fn get_auth_header(&self, auth: Auth, request: &request::Request) -> RegistryResult<String> {
         match auth {
             Auth::Basic(_) => Ok(format!("Basic {}", self.get_config_auth())),
             Auth::Bearer(auth) => {
@@ -772,10 +792,7 @@ impl RegistryReader {
             if let Some(resp_auth_header) = resp.headers().get(HEADER_WWW_AUTHENTICATE) {
                 // Get token from registry authorization server
                 if let Some(auth) = RegistryState::parse_auth(resp_auth_header) {
-                    let auth_header = self
-                        .state
-                        .get_auth_header(auth, &self.request)
-                        .map_err(|e| RegistryError::Common(e.to_string()))?;
+                    let auth_header = self.state.get_auth_header(auth, &self.request)?;
 
                     headers.insert(
                         HEADER_AUTHORIZATION,
@@ -978,8 +995,10 @@ impl RegistryReader {
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(RegistryError::Request(ConnectionError::ErrorWithMsg(
-                format!("unexpected HTTP {status} response to Range {range}"),
+            return Err(RegistryError::Request(ConnectionError::Status(
+                resp.status_error(format!(
+                    "unexpected HTTP {status} response to Range {range}"
+                )),
             )));
         }
         resp.copy_to(buf)
@@ -1963,8 +1982,8 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(RegistryError::Request(ConnectionError::ErrorWithMsg(msg)))
-                if msg == "rate limited"
+            Err(RegistryError::Request(ConnectionError::Status(e)))
+                if e.status == StatusCode::TOO_MANY_REQUESTS && e.message == "rate limited"
         ));
     }
 
@@ -2535,5 +2554,195 @@ mod tests {
 
         registry.shutdown();
         nydus_utils::config::remove(id, &nydus_utils::config::Keys::RegistryAuth);
+    }
+
+    /// A registry that answers each request with `respond(method, path, address)` and logs the
+    /// time and path of every request. It serves connections concurrently.
+    struct ScriptedRegistry {
+        addr: String,
+        log: Arc<Mutex<Vec<(std::time::Instant, String)>>>,
+    }
+
+    impl ScriptedRegistry {
+        fn start<F>(respond: F) -> Self
+        where
+            F: Fn(&str, &str, &str) -> String + Send + Sync + 'static,
+        {
+            use std::io::{BufRead, BufReader, Read, Write};
+            use std::net::TcpListener;
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let (server_log, server_addr, respond) = (log.clone(), addr.clone(), Arc::new(respond));
+            thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(stream) = stream else { break };
+                    let (log, addr, respond) =
+                        (server_log.clone(), server_addr.clone(), respond.clone());
+                    thread::spawn(move || {
+                        let mut reader = BufReader::new(stream);
+                        let mut request_line = String::new();
+                        if reader.read_line(&mut request_line).is_err() {
+                            return;
+                        }
+                        let mut parts = request_line.split(' ');
+                        let method = parts.next().unwrap_or("").to_string();
+                        let path = parts.next().unwrap_or("").to_string();
+                        let mut content_length = 0;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                                break;
+                            }
+                            if let Some((name, value)) = line.trim_end().split_once(':') {
+                                if name.eq_ignore_ascii_case("content-length") {
+                                    content_length = value.trim().parse().unwrap();
+                                }
+                            }
+                        }
+                        let mut body = vec![0u8; content_length];
+                        let _ = reader.read_exact(&mut body);
+                        log.lock()
+                            .unwrap()
+                            .push((std::time::Instant::now(), path.clone()));
+                        let response = respond(&method, &path, &addr);
+                        let _ = reader.get_mut().write_all(response.as_bytes());
+                    });
+                }
+            });
+            ScriptedRegistry { addr, log }
+        }
+
+        fn requests(&self) -> Vec<String> {
+            self.log
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, p)| p.clone())
+                .collect()
+        }
+
+        fn host(&self) -> String {
+            self.addr.clone()
+        }
+    }
+
+    fn http_response(status: &str, headers: &[(&str, &str)], body: &str) -> String {
+        let mut response = format!("HTTP/1.1 {status}\r\n");
+        for (name, value) in headers {
+            response.push_str(&format!("{name}: {value}\r\n"));
+        }
+        response.push_str(&format!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        response
+    }
+
+    fn unauthorized(addr: &str) -> String {
+        let challenge = format!("Bearer realm=\"http://{addr}/token\",service=\"fake-registry\"");
+        http_response("401 Unauthorized", &[("WWW-Authenticate", &challenge)], "")
+    }
+
+    /// A reader of blob `fake-blob` in `registry`, with no token refresh thread.
+    fn scripted_reader(id: &str, registry: &ScriptedRegistry, retry_limit: u8) -> TestReader {
+        let config = RegistryConfig {
+            scheme: "http".to_string(),
+            host: registry.addr.clone(),
+            repo: "test".to_string(),
+            retry_limit,
+            ..Default::default()
+        };
+        let con_config: ConnectionConfig = config.into();
+        let request = request::Request::new(
+            Connection::new(&con_config).unwrap(),
+            con_config.proxy.clone(),
+            false,
+            id,
+        );
+        let state = Arc::new(RegistryState {
+            id: id.to_string(),
+            scheme: Scheme::new(false),
+            host: registry.addr.clone(),
+            repo: "test".to_string(),
+            retry_limit,
+            skip_verify: false,
+            blob_url_scheme: String::new(),
+            blob_redirected_host: String::new(),
+            cached_auth_using_http_get: Default::default(),
+            cached_auth: Default::default(),
+            cached_config_auth: Default::default(),
+            cached_redirect: Default::default(),
+            token_refresh_at: ArcSwapOption::new(None),
+            cached_bearer_auth: ArcSwapOption::new(None),
+        });
+        TestReader(RegistryReader {
+            blob_id: "fake-blob".to_string(),
+            request,
+            state,
+            metrics: BackendMetrics::new(id, "registry"),
+            first: First::new(),
+        })
+    }
+
+    /// A `RegistryReader` that shuts down its connection and releases its metrics when dropped.
+    struct TestReader(RegistryReader);
+
+    impl std::ops::Deref for TestReader {
+        type Target = RegistryReader;
+        fn deref(&self) -> &RegistryReader {
+            &self.0
+        }
+    }
+
+    impl Drop for TestReader {
+        fn drop(&mut self) {
+            self.0.request.shutdown();
+            let _ = self.0.metrics.release();
+        }
+    }
+
+    #[test]
+    fn test_read_fails_fast_on_404_and_403() {
+        for (status, id) in [
+            ("404 Not Found", "/test-read-fails-fast-404"),
+            ("403 Forbidden", "/test-read-fails-fast-403"),
+        ] {
+            let registry = ScriptedRegistry::start(move |_, _, _| http_response(status, &[], ""));
+            let reader = scripted_reader(id, &registry, 8);
+            let mut buf = [0u8; 16];
+            let err = reader.read(&mut buf, 0).unwrap_err();
+            assert_eq!(err.classify(), ErrorClass::FailFast, "{status}");
+            assert_eq!(registry.requests().len(), 1, "{status}");
+        }
+    }
+
+    #[test]
+    fn test_token_fetch_429_is_rate_limited() {
+        let registry = ScriptedRegistry::start(|_, path, addr| {
+            if path.starts_with("/token") {
+                http_response("429 Too Many Requests", &[("Retry-After", "1")], "")
+            } else {
+                unauthorized(addr)
+            }
+        });
+        let reader = scripted_reader("/test-token-fetch-429", &registry, 0);
+        let mut buf = [0u8; 16];
+        let err = reader.try_read(&mut buf, 0).unwrap_err();
+        assert_eq!(
+            err.classify(),
+            ErrorClass::RateLimited {
+                host: Some(registry.host()),
+                retry_after: Some(Duration::from_secs(1)),
+            }
+        );
+        // The 429 to the POST isn't followed by a GET.
+        let tokens = registry
+            .requests()
+            .iter()
+            .filter(|p| p.starts_with("/token"))
+            .count();
+        assert_eq!(tokens, 1);
     }
 }

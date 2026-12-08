@@ -81,14 +81,15 @@ backend-localdisk = []
 backend-localdisk-gpt = ["gpt", "backend-localdisk"]
 backend-localfs = []
 backend-oss = ["base64", "httpdate", "hmac", "sha1", "reqwest", "url"]
-backend-registry = ["base64", "reqwest", "url"]
-backend-s3 = ["base64", "hmac", "http", "reqwest", "sha2", "time", "url"]
+backend-registry = ["base64", "httpdate", "reqwest", "url"]
+backend-s3 = ["base64", "hmac", "http", "httpdate", "reqwest", "sha2", "time", "url"]
 backend-http-proxy = [
     "hyper",
     "hyperlocal",
     "http",
     "hyper-util",
     "http-body-util",
+    "httpdate",
     "reqwest",
     "url",
 ]

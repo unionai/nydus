@@ -20,7 +20,7 @@ use reqwest::{
 
 use nydus_api::ProxyConfig;
 
-use crate::backend::connection::{Connection, ConnectionError, ReqBody};
+use crate::backend::connection::{Connection, ConnectionError, ReqBody, StatusError};
 use crate::backend::BackendContext;
 
 #[cfg(feature = "backend-dragonfly-proxy")]
@@ -70,6 +70,16 @@ impl Response {
             #[cfg(feature = "backend-dragonfly-proxy")]
             Self::ProxySDK(resp) => &resp.header,
         }
+    }
+
+    /// Describes this failed response as a `StatusError` with `message`.
+    pub fn status_error(&self, message: String) -> StatusError {
+        let url = match self {
+            Self::HTTP(resp) => Some(resp.url().as_str()),
+            #[cfg(feature = "backend-dragonfly-proxy")]
+            Self::ProxySDK(_) => None,
+        };
+        StatusError::new(self.status(), self.headers(), url, message)
     }
 
     pub fn reader(self) -> Box<dyn Read + Send> {

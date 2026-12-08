@@ -177,6 +177,21 @@ impl fmt::Display for BackendError {
     }
 }
 
+/// How `retry_op` treats a failed read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ErrorClass {
+    /// Retrying can't help: a 4xx other than 429, a malformed URL, or a shut-down connection.
+    FailFast,
+    /// The server answered 429. `host` is the `host:port` that answered, `retry_after` its
+    /// `Retry-After`.
+    RateLimited {
+        host: Option<String>,
+        retry_after: Option<Duration>,
+    },
+    /// Anything else, such as a connection error, a timeout, a 5xx or a short read.
+    Transient,
+}
+
 /// Specialized `Result` for storage backends.
 pub type BackendResult<T> = std::result::Result<T, BackendError>;
 
@@ -243,6 +258,44 @@ impl BackendError {
                 self::connection::ConnectionError::Disconnected,
             )) => true,
             _ => false,
+        }
+    }
+
+    /// The network error underneath this error, if it has one.
+    #[cfg(any(
+        feature = "backend-oss",
+        feature = "backend-registry",
+        feature = "backend-s3",
+        feature = "backend-http-proxy",
+    ))]
+    fn connection_error(&self) -> Option<&self::connection::ConnectionError> {
+        match self {
+            #[cfg(feature = "backend-registry")]
+            BackendError::Registry(self::registry::RegistryError::Request(e)) => Some(e),
+            #[cfg(feature = "backend-http-proxy")]
+            BackendError::HttpProxy(self::http_proxy::HttpProxyError::RemoteRequest(e)) => Some(e),
+            BackendError::Request(self::request::RequestError::Connection(e)) => Some(e),
+            _ => None,
+        }
+    }
+
+    /// How a read that failed with this error should be retried.
+    pub fn classify(&self) -> ErrorClass {
+        #[cfg(any(
+            feature = "backend-oss",
+            feature = "backend-registry",
+            feature = "backend-s3",
+            feature = "backend-http-proxy",
+        ))]
+        if let Some(e) = self.connection_error() {
+            return e.classify();
+        }
+        match self {
+            #[cfg(feature = "backend-registry")]
+            BackendError::Registry(
+                self::registry::RegistryError::Url(..) | self::registry::RegistryError::Scheme(_),
+            ) => ErrorClass::FailFast,
+            _ => ErrorClass::Transient,
         }
     }
 
@@ -365,10 +418,12 @@ where
                 // 1. No remaining retry count
                 // 2. Proxy forbidden
                 // 3. Proxy limited + prefetch
-                // 4. A shut-down connection, which fails every retry too: retrying it only holds
-                //    the caller (and any lock it holds) through the QPS limiter's waits.
-                let final_error =
-                    proxy_forbidden || (proxy_limited && is_prefetch) || err.is_disconnected();
+                // 4. An error a retry can't fix, such as a 404 or a shut-down connection. A
+                //    shut-down connection fails every retry too: retrying it only holds the
+                //    caller (and any lock it holds) through the QPS limiter's waits.
+                let final_error = proxy_forbidden
+                    || (proxy_limited && is_prefetch)
+                    || err.classify() == ErrorClass::FailFast;
                 if retry_count > 0 && !final_error {
                     retry_count -= 1;
 
