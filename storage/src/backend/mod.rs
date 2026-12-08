@@ -326,9 +326,57 @@ fn random_duration(min_millis: u64, max_millis: u64) -> Duration {
     Duration::from_millis(rng.gen_range(min_millis..=max_millis))
 }
 
-/// Proxy-aware retry loop for backend read operations.
+/// Base of the exponential backoff between retries of a read that doesn't use a proxy.
+pub const RETRY_BACKOFF_BASE: Duration = Duration::from_millis(500);
+/// Longest backoff between two retries of a read that doesn't use a proxy.
+pub const RETRY_BACKOFF_CAP: Duration = Duration::from_secs(30);
+
+/// How often, and after how long, `retry_op` retries a read that doesn't use a proxy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// Retries of an on-demand read after a transient error. 0 means no retry.
+    pub retry_limit: u8,
+    pub backoff_base: Duration,
+    pub backoff_cap: Duration,
+}
+
+impl RetryPolicy {
+    /// The policy for a backend's `retry_limit`, with the default backoff.
+    pub fn new(retry_limit: u8) -> Self {
+        RetryPolicy {
+            retry_limit,
+            backoff_base: RETRY_BACKOFF_BASE,
+            backoff_cap: RETRY_BACKOFF_CAP,
+        }
+    }
+
+    /// The longest wait before retry `n`, counting from 0: `min(cap, base * 2^n)`.
+    pub fn max_backoff(&self, n: u32) -> Duration {
+        let factor = 1u32.checked_shl(n).unwrap_or(u32::MAX);
+        self.backoff_base
+            .saturating_mul(factor)
+            .min(self.backoff_cap)
+    }
+
+    /// The wait before retry `n`, drawn with equal jitter from `[max / 2, max]`, where `max` is
+    /// `max_backoff(n)`.
+    pub fn backoff(&self, n: u32) -> Duration {
+        let max = self.max_backoff(n);
+        let half = max / 2;
+        half + random_up_to(max - half)
+    }
+}
+
+/// A uniformly random duration in `[0, max]`.
+fn random_up_to(max: Duration) -> Duration {
+    use rand::Rng;
+    let nanos = u64::try_from(max.as_nanos()).unwrap_or(u64::MAX);
+    Duration::from_nanos(rand::thread_rng().gen_range(0..=nanos))
+}
+
+/// Retry loop for backend read operations.
 ///
-/// Retry policy:
+/// A read whose first failure went through a Dragonfly proxy is retried as follows:
 /// - On-demand requests get 3 retries, prefetch gets 1
 /// - Proxy-forbidden (403): return immediately, no retry
 /// - Proxy rate-limited (429) + prefetch: return immediately
@@ -336,17 +384,32 @@ fn random_duration(min_millis: u64, max_millis: u64) -> Duration {
 /// - SDK internal error: disable SDK, retry via HTTP proxy
 /// - Last retry: disable proxy and apply QPS limiter for source fallback
 /// - Prefetch retries: random sleep 100ms-1s between attempts
+///
+/// Any other read is retried as `retry_direct` describes.
+///
+/// Neither retries an error that `BackendError::classify` calls `FailFast`.
 pub fn retry_op<T, F>(
     metrics: &BackendMetrics,
     context: &mut BackendContext,
     data_len: usize,
+    policy: RetryPolicy,
     mut op: F,
 ) -> BackendResult<T>
 where
     F: FnMut(&mut BackendContext) -> BackendResult<T>,
 {
     let is_prefetch = context.request_source == RequestSource::Prefetch;
-    let mut retry_count: u32 = if is_prefetch { 1 } else { 3 };
+    // Retries left for a read that first failed through the proxy.
+    let mut proxy_retry_count: u32 = if is_prefetch { 1 } else { 3 };
+    // Retries left, and retries made, for a read that first failed without the proxy.
+    let mut retry_count: u32 = if is_prefetch {
+        1
+    } else {
+        policy.retry_limit as u32
+    };
+    let mut retries: u32 = 0;
+    // Whether the first failure went through the proxy, which picks the policy for the rest.
+    let mut via_proxy = None;
 
     loop {
         context.using_proxy_sdk = false;
@@ -389,69 +452,18 @@ where
                 }
                 metrics.end(&begin_time, data_len, true);
 
-                let proxy_forbidden = err.is_proxy_forbidden();
-                if proxy_forbidden {
-                    warn!("proxy blocked the request");
-                }
-
-                let proxy_limited = err.is_proxy_limited();
-                if proxy_limited {
-                    warn!("proxy rate limited the request");
-                }
-
-                let proxy_sdk_internal = err.is_proxy_sdk_internal();
-                if proxy_sdk_internal {
-                    warn!("proxy SDK internal error, fallback to proxy mode");
-                    context.disable_proxy_sdk = true;
-                }
-
-                // SDK retries internally, reduce retry count
-                if context.using_proxy_sdk && !proxy_sdk_internal {
-                    if is_prefetch {
-                        retry_count = 0;
-                    } else if retry_count > 1 {
-                        retry_count = 1;
-                    }
-                }
-
-                // Do not retry for:
-                // 1. No remaining retry count
-                // 2. Proxy forbidden
-                // 3. Proxy limited + prefetch
-                // 4. An error a retry can't fix, such as a 404 or a shut-down connection. A
-                //    shut-down connection fails every retry too: retrying it only holds the
-                //    caller (and any lock it holds) through the QPS limiter's waits.
-                let final_error = proxy_forbidden
-                    || (proxy_limited && is_prefetch)
-                    || err.classify() == ErrorClass::FailFast;
-                if retry_count > 0 && !final_error {
-                    retry_count -= 1;
-
-                    // Last retry or rate-limited on-demand: disable proxy, use QPS limiter
-                    if (retry_count == 0 || proxy_limited) && !is_prefetch {
-                        warn!(
-                            "retry via source backend with QPS limiter, remains: {}",
-                            retry_count
-                        );
-                        context.disable_proxy = true;
-                        let limited = BACKEND_QPS_LIMITER.acquire();
-                        if limited {
-                            warn!("source backend request rate-limited by QPS limiter");
-                        }
-                    } else {
-                        context.disable_proxy = false;
-                        if is_prefetch {
-                            let duration = random_duration(100, 1000);
-                            warn!(
-                                "retry prefetch, remains: {}, sleep: {:?}",
-                                retry_count, duration
-                            );
-                            sleep(duration);
-                        } else {
-                            warn!("retry via proxy, remains: {}", retry_count);
-                        }
-                    }
+                let retry = if *via_proxy.get_or_insert(context.using_proxy) {
+                    retry_through_proxy(context, &err, is_prefetch, &mut proxy_retry_count)
                 } else {
+                    retry_direct(
+                        err.classify(),
+                        is_prefetch,
+                        policy,
+                        &mut retry_count,
+                        &mut retries,
+                    )
+                };
+                if !retry {
                     ERROR_HOLDER
                         .lock()
                         .unwrap()
@@ -462,6 +474,118 @@ where
             }
         }
     }
+}
+
+/// Decides whether to retry a read whose first failure went through the proxy, and prepares the
+/// retry. `retry_count` is the number of retries left.
+fn retry_through_proxy(
+    context: &mut BackendContext,
+    err: &BackendError,
+    is_prefetch: bool,
+    retry_count: &mut u32,
+) -> bool {
+    let proxy_forbidden = err.is_proxy_forbidden();
+    if proxy_forbidden {
+        warn!("proxy blocked the request");
+    }
+
+    let proxy_limited = err.is_proxy_limited();
+    if proxy_limited {
+        warn!("proxy rate limited the request");
+    }
+
+    let proxy_sdk_internal = err.is_proxy_sdk_internal();
+    if proxy_sdk_internal {
+        warn!("proxy SDK internal error, fallback to proxy mode");
+        context.disable_proxy_sdk = true;
+    }
+
+    // SDK retries internally, reduce retry count
+    if context.using_proxy_sdk && !proxy_sdk_internal {
+        if is_prefetch {
+            *retry_count = 0;
+        } else if *retry_count > 1 {
+            *retry_count = 1;
+        }
+    }
+
+    // Do not retry for:
+    // 1. No remaining retry count
+    // 2. Proxy forbidden
+    // 3. Proxy limited + prefetch
+    // 4. An error a retry can't fix, such as a 404 or a shut-down connection. A shut-down
+    //    connection fails every retry too: retrying it only holds the caller (and any lock it
+    //    holds) through the QPS limiter's waits.
+    let final_error =
+        proxy_forbidden || (proxy_limited && is_prefetch) || err.classify() == ErrorClass::FailFast;
+    if *retry_count == 0 || final_error {
+        return false;
+    }
+    *retry_count -= 1;
+
+    // Last retry or rate-limited on-demand: disable proxy, use QPS limiter
+    if (*retry_count == 0 || proxy_limited) && !is_prefetch {
+        warn!(
+            "retry via source backend with QPS limiter, remains: {}",
+            retry_count
+        );
+        context.disable_proxy = true;
+        let limited = BACKEND_QPS_LIMITER.acquire();
+        if limited {
+            warn!("source backend request rate-limited by QPS limiter");
+        }
+    } else {
+        context.disable_proxy = false;
+        if is_prefetch {
+            let duration = random_duration(100, 1000);
+            warn!(
+                "retry prefetch, remains: {}, sleep: {:?}",
+                retry_count, duration
+            );
+            sleep(duration);
+        } else {
+            warn!("retry via proxy, remains: {}", retry_count);
+        }
+    }
+    true
+}
+
+/// Decides whether to retry a read that doesn't use the proxy, and waits before the retry.
+/// `retry_count` is the number of retries left, `retries` the number made.
+///
+/// - A `FailFast` error is never retried.
+/// - An on-demand read is retried `RetryPolicy::retry_limit` times. Before retry `n` it waits
+///   for the 429's `Retry-After` if there is one, and otherwise `RetryPolicy::backoff(n)`.
+/// - A prefetch read is retried once, after a random 100ms-1s.
+fn retry_direct(
+    class: ErrorClass,
+    is_prefetch: bool,
+    policy: RetryPolicy,
+    retry_count: &mut u32,
+    retries: &mut u32,
+) -> bool {
+    if class == ErrorClass::FailFast || *retry_count == 0 {
+        return false;
+    }
+    *retry_count -= 1;
+
+    let wait = match class {
+        _ if is_prefetch => random_duration(100, 1000),
+        ErrorClass::RateLimited {
+            retry_after: Some(retry_after),
+            ..
+        } => retry_after,
+        _ => policy.backoff(*retries),
+    };
+    *retries += 1;
+    warn!(
+        "retry {} read, remains: {}, sleep: {:?}",
+        if is_prefetch { "prefetch" } else { "on-demand" },
+        retry_count,
+        wait
+    );
+    sleep(wait);
+    true
 }
 
 pub trait BlobReader: Send + Sync {
@@ -502,8 +626,8 @@ pub trait BlobReader: Send + Sync {
     /// retried. For local backends (`expect_exact_read() == false`), a short
     /// read is returned as-is.
     ///
-    /// It will try `BlobBackend::retry_limit()` times at most and return the first successfully
-    /// read data.
+    /// It retries as `retry_op()` and `BlobReader::retry_policy()` describe, and returns the first
+    /// successfully read data.
     fn read(&self, buf: &mut [u8], offset: u64) -> BackendResult<usize> {
         self.read_with_source(buf, offset, RequestSource::OnDemand)
     }
@@ -525,15 +649,21 @@ pub trait BlobReader: Send + Sync {
         };
         let buf_len = buf.len();
         let strict = self.expect_exact_read();
-        retry_op(self.metrics(), &mut ctx, buf_len, |ctx| {
-            let size = self.try_read_ctx(buf, offset, Some(ctx))?;
-            if strict && size != buf_len {
-                return Err(BackendError::CopyData(StorageError::CacheIndex(
-                    std::io::Error::other(format!("expected {} bytes, got {}", buf_len, size)),
-                )));
-            }
-            Ok(size)
-        })
+        retry_op(
+            self.metrics(),
+            &mut ctx,
+            buf_len,
+            self.retry_policy(),
+            |ctx| {
+                let size = self.try_read_ctx(buf, offset, Some(ctx))?;
+                if strict && size != buf_len {
+                    return Err(BackendError::CopyData(StorageError::CacheIndex(
+                        std::io::Error::other(format!("expected {} bytes, got {}", buf_len, size)),
+                    )));
+                }
+                Ok(size)
+            },
+        )
     }
 
     /// Read as much as possible data into buffer.
@@ -544,7 +674,7 @@ pub trait BlobReader: Send + Sync {
         while left > 0 {
             let mut ctx = BackendContext::default();
             let current_off = off;
-            let cnt = retry_op(self.metrics(), &mut ctx, left, |ctx| {
+            let cnt = retry_op(self.metrics(), &mut ctx, left, self.retry_policy(), |ctx| {
                 self.try_read_ctx(
                     &mut buf[current_off..],
                     offset + current_off as u64,
@@ -567,8 +697,8 @@ pub trait BlobReader: Send + Sync {
     /// - bytes of data read, which may be smaller than max_size
     /// - error code if error happens
     ///
-    /// It will try `BlobBackend::retry_limit()` times at most and return the first successfully
-    /// read data.
+    /// It retries as `retry_op()` and `BlobReader::retry_policy()` describe, and returns the first
+    /// successfully read data.
     fn readv(
         &self,
         bufs: &[FileVolatileSlice],
@@ -628,6 +758,11 @@ pub trait BlobReader: Send + Sync {
     /// Get maximum number of times to retry when encountering IO errors.
     fn retry_limit(&self) -> u8 {
         0
+    }
+
+    /// How `read()`, `read_all()` and `readv()` retry a failed read.
+    fn retry_policy(&self) -> RetryPolicy {
+        RetryPolicy::new(self.retry_limit())
     }
 }
 
@@ -895,12 +1030,93 @@ mod tests {
         assert!(!err.is_proxy_sdk_internal());
     }
 
+    /// `RetryPolicy::new(retry_limit)` with a backoff short enough for tests.
+    fn fast_policy(retry_limit: u8) -> RetryPolicy {
+        RetryPolicy {
+            retry_limit,
+            backoff_base: Duration::from_millis(20),
+            backoff_cap: Duration::from_millis(80),
+        }
+    }
+
+    #[test]
+    fn test_retry_policy_backoff() {
+        let policy = RetryPolicy::new(8);
+        let max: Vec<u64> = (0..10)
+            .map(|n| policy.max_backoff(n).as_millis() as u64)
+            .collect();
+        assert_eq!(
+            max,
+            [500, 1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000, 30000]
+        );
+        // The worst-case sleep of a read with retry_limit 8.
+        let worst: Duration = (0..8).map(|n| policy.max_backoff(n)).sum();
+        assert_eq!(worst, Duration::from_millis(91_500));
+        // No overflow however many retries.
+        assert_eq!(policy.max_backoff(40), RETRY_BACKOFF_CAP);
+        assert_eq!(policy.max_backoff(u32::MAX), RETRY_BACKOFF_CAP);
+
+        for n in 0..10 {
+            let max = policy.max_backoff(n);
+            for _ in 0..100 {
+                let wait = policy.backoff(n);
+                assert!(wait >= max / 2 && wait <= max, "retry {n}: {wait:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_retry_op_retries_transient_errors_retry_limit_times() {
+        let metrics = BackendMetrics::new("test-retry-limit", "test");
+        let policy = fast_policy(4);
+        let mut attempts = Vec::new();
+        let result: BackendResult<usize> = retry_op(
+            &metrics,
+            &mut BackendContext::default(),
+            1024,
+            policy,
+            |_ctx| {
+                attempts.push(std::time::Instant::now());
+                Err(BackendError::Unsupported("transient".to_string()))
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(attempts.len(), 5);
+        for (n, pair) in attempts.windows(2).enumerate() {
+            let (wait, max) = (pair[1] - pair[0], policy.max_backoff(n as u32));
+            assert!(
+                wait >= max / 2 && wait < max + Duration::from_millis(200),
+                "retry {n} waited {wait:?}"
+            );
+        }
+        metrics.release().unwrap();
+    }
+
+    #[test]
+    fn test_retry_op_retry_limit_zero_does_not_retry() {
+        let metrics = BackendMetrics::new("test-retry-limit-zero", "test");
+        let mut attempts = 0;
+        let result: BackendResult<usize> = retry_op(
+            &metrics,
+            &mut BackendContext::default(),
+            1024,
+            RetryPolicy::new(0),
+            |_ctx| {
+                attempts += 1;
+                Err(BackendError::Unsupported("transient".to_string()))
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
+        metrics.release().unwrap();
+    }
+
     #[test]
     fn test_retry_op_success_on_first_try() {
         let metrics = BackendMetrics::new("test-retry-success", "test");
         let mut ctx = BackendContext::default();
 
-        let result = retry_op(&metrics, &mut ctx, 1024, |_ctx| Ok(42usize));
+        let result = retry_op(&metrics, &mut ctx, 1024, fast_policy(3), |_ctx| Ok(42usize));
 
         assert_eq!(result.unwrap(), 42);
         assert!(ctx.error.is_none());
@@ -912,7 +1128,7 @@ mod tests {
         let mut ctx = BackendContext::default();
 
         let mut attempt = 0;
-        let result = retry_op(&metrics, &mut ctx, 1024, |_ctx| {
+        let result = retry_op(&metrics, &mut ctx, 1024, fast_policy(3), |_ctx| {
             attempt += 1;
             if attempt < 3 {
                 Err(BackendError::Unsupported(format!("attempt {}", attempt)))
@@ -932,14 +1148,15 @@ mod tests {
         let mut ctx = BackendContext::default();
 
         let mut attempt = 0;
-        let result: BackendResult<usize> = retry_op(&metrics, &mut ctx, 1024, |_ctx| {
-            attempt += 1;
-            Err(BackendError::Registry(
-                self::registry::RegistryError::Request(
-                    self::connection::ConnectionError::Disconnected,
-                ),
-            ))
-        });
+        let result: BackendResult<usize> =
+            retry_op(&metrics, &mut ctx, 1024, fast_policy(3), |_ctx| {
+                attempt += 1;
+                Err(BackendError::Registry(
+                    self::registry::RegistryError::Request(
+                        self::connection::ConnectionError::Disconnected,
+                    ),
+                ))
+            });
 
         assert!(result.unwrap_err().is_disconnected());
         assert_eq!(attempt, 1);
@@ -955,10 +1172,11 @@ mod tests {
         };
 
         let mut attempt = 0;
-        let result: BackendResult<usize> = retry_op(&metrics, &mut ctx, 1024, |_ctx| {
-            attempt += 1;
-            Err(BackendError::Unsupported(format!("attempt {}", attempt)))
-        });
+        let result: BackendResult<usize> =
+            retry_op(&metrics, &mut ctx, 1024, fast_policy(3), |_ctx| {
+                attempt += 1;
+                Err(BackendError::Unsupported(format!("attempt {}", attempt)))
+            });
 
         assert!(result.is_err());
         // Prefetch gets 1 retry (initial attempt + 1 retry = 2 attempts max)

@@ -25,7 +25,7 @@ use crate::backend::connection::{Connection, ConnectionConfig, ConnectionError, 
 use crate::backend::request;
 use crate::backend::request::is_success_status;
 use crate::backend::{
-    BackendContext, BackendError, BackendResult, BlobBackend, BlobReader, ErrorClass,
+    BackendContext, BackendError, BackendResult, BlobBackend, BlobReader, ErrorClass, RetryPolicy,
 };
 
 const REGISTRY_CLIENT_ID: &str = "nydus-registry-client";
@@ -249,8 +249,8 @@ struct RegistryState {
     host: String,
     // Image repo name like: library/ubuntu
     repo: String,
-    // Retry limit for read operation
-    retry_limit: u8,
+    // How reads are retried, including the configured retry limit
+    retry_policy: RetryPolicy,
     // When true, skip TLS certificate verification AND allow HTTPS-to-HTTP fallback.
     // When false (default), TLS errors propagate as-is without falling back to HTTP.
     skip_verify: bool,
@@ -1147,7 +1147,11 @@ impl BlobReader for RegistryReader {
     }
 
     fn retry_limit(&self) -> u8 {
-        self.state.retry_limit
+        self.state.retry_policy.retry_limit
+    }
+
+    fn retry_policy(&self) -> RetryPolicy {
+        self.state.retry_policy
     }
 }
 
@@ -1193,7 +1197,7 @@ impl Registry {
             repo: config.repo.clone(),
             cached_auth,
             cached_config_auth: Cache::new(auth.clone().unwrap_or_default()),
-            retry_limit,
+            retry_policy: RetryPolicy::new(retry_limit),
             skip_verify: config.skip_verify,
             blob_url_scheme: config.blob_url_scheme.clone(),
             blob_redirected_host: config.blob_redirected_host.clone(),
@@ -1378,7 +1382,7 @@ mod tests {
             scheme: Scheme::new(use_https),
             host: "example.com".to_string(),
             repo: "library/test".to_string(),
-            retry_limit: 5,
+            retry_policy: RetryPolicy::new(5),
             skip_verify,
             blob_url_scheme: "https".to_string(),
             blob_redirected_host: "blob.example.com".to_string(),
@@ -1475,7 +1479,7 @@ mod tests {
             scheme: Scheme::new(true),
             host: "example.com".to_string(),
             repo: "library/test".to_string(),
-            retry_limit: 5,
+            retry_policy: RetryPolicy::new(5),
             skip_verify: false,
             blob_url_scheme: "https".to_string(),
             blob_redirected_host: "blob.example.com".to_string(),
@@ -1510,7 +1514,7 @@ mod tests {
             scheme: Scheme::new(true),
             host: "example.com".to_string(),
             repo: "library/test".to_string(),
-            retry_limit: 5,
+            retry_policy: RetryPolicy::new(5),
             skip_verify: false,
             blob_url_scheme: "https".to_string(),
             blob_redirected_host: "blob.example.com".to_string(),
@@ -1556,7 +1560,7 @@ mod tests {
             scheme: Scheme::new(false),
             host: "alibaba-inc.com".to_string(),
             repo: "nydus".to_string(),
-            retry_limit: 5,
+            retry_policy: RetryPolicy::new(5),
             skip_verify: false,
             blob_url_scheme: "https".to_string(),
             blob_redirected_host: "oss.alibaba-inc.com".to_string(),
@@ -2068,7 +2072,7 @@ mod tests {
             scheme: Scheme::new(true),
             host: "example.com".to_string(),
             repo: "library/test".to_string(),
-            retry_limit: 5,
+            retry_policy: RetryPolicy::new(5),
             skip_verify: false,
             blob_url_scheme: String::new(),
             blob_redirected_host: String::new(),
@@ -2469,7 +2473,7 @@ mod tests {
             scheme: Scheme::new(false),
             host: addr,
             repo: "test".to_string(),
-            retry_limit: 0,
+            retry_policy: RetryPolicy::new(0),
             skip_verify: false,
             blob_url_scheme: String::new(),
             blob_redirected_host: String::new(),
@@ -2556,8 +2560,17 @@ mod tests {
         nydus_utils::config::remove(id, &nydus_utils::config::Keys::RegistryAuth);
     }
 
-    /// A registry that answers each request with `respond(method, path, address)` and logs the
-    /// time and path of every request. It serves connections concurrently.
+    /// A request to a `ScriptedRegistry`.
+    struct ScriptedRequest {
+        path: String,
+        /// The `Authorization` header, or "".
+        auth: String,
+        /// The registry's address.
+        addr: String,
+    }
+
+    /// A registry that answers each request with `respond(request)` and logs the time and path of
+    /// every request. It serves connections concurrently.
     struct ScriptedRegistry {
         addr: String,
         log: Arc<Mutex<Vec<(std::time::Instant, String)>>>,
@@ -2566,7 +2579,7 @@ mod tests {
     impl ScriptedRegistry {
         fn start<F>(respond: F) -> Self
         where
-            F: Fn(&str, &str, &str) -> String + Send + Sync + 'static,
+            F: Fn(&ScriptedRequest) -> String + Send + Sync + 'static,
         {
             use std::io::{BufRead, BufReader, Read, Write};
             use std::net::TcpListener;
@@ -2586,18 +2599,20 @@ mod tests {
                         if reader.read_line(&mut request_line).is_err() {
                             return;
                         }
-                        let mut parts = request_line.split(' ');
-                        let method = parts.next().unwrap_or("").to_string();
-                        let path = parts.next().unwrap_or("").to_string();
-                        let mut content_length = 0;
+                        let path = request_line.split(' ').nth(1).unwrap_or("").to_string();
+                        let (mut auth, mut content_length) = (String::new(), 0);
                         loop {
                             let mut line = String::new();
                             if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
                                 break;
                             }
                             if let Some((name, value)) = line.trim_end().split_once(':') {
-                                if name.eq_ignore_ascii_case("content-length") {
-                                    content_length = value.trim().parse().unwrap();
+                                match name.to_ascii_lowercase().as_str() {
+                                    "authorization" => auth = value.trim().to_string(),
+                                    "content-length" => {
+                                        content_length = value.trim().parse().unwrap()
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -2606,7 +2621,7 @@ mod tests {
                         log.lock()
                             .unwrap()
                             .push((std::time::Instant::now(), path.clone()));
-                        let response = respond(&method, &path, &addr);
+                        let response = respond(&ScriptedRequest { path, auth, addr });
                         let _ = reader.get_mut().write_all(response.as_bytes());
                     });
                 }
@@ -2621,6 +2636,10 @@ mod tests {
                 .iter()
                 .map(|(_, p)| p.clone())
                 .collect()
+        }
+
+        fn request_times(&self) -> Vec<std::time::Instant> {
+            self.log.lock().unwrap().iter().map(|(t, _)| *t).collect()
         }
 
         fn host(&self) -> String {
@@ -2640,12 +2659,41 @@ mod tests {
         response
     }
 
+    const BLOB: &str = "fake-blob-data!!";
+
+    fn blob_ok() -> String {
+        http_response("200 OK", &[], BLOB)
+    }
+
+    fn too_many_requests(retry_after: Option<&str>) -> String {
+        match retry_after {
+            Some(value) => http_response("429 Too Many Requests", &[("Retry-After", value)], ""),
+            None => http_response("429 Too Many Requests", &[], ""),
+        }
+    }
+
     fn unauthorized(addr: &str) -> String {
         let challenge = format!("Bearer realm=\"http://{addr}/token\",service=\"fake-registry\"");
         http_response("401 Unauthorized", &[("WWW-Authenticate", &challenge)], "")
     }
 
-    /// A reader of blob `fake-blob` in `registry`, with no token refresh thread.
+    /// Asserts that each wait between `times` is within the jitter bounds of `policy`'s backoff.
+    fn assert_backoff(times: &[std::time::Instant], policy: RetryPolicy) {
+        for (n, pair) in times.windows(2).enumerate() {
+            let (wait, max) = (pair[1] - pair[0], policy.max_backoff(n as u32));
+            assert!(
+                wait >= max / 2 && wait < max + Duration::from_millis(200),
+                "retry {n} waited {wait:?}, expected {:?} to {max:?}",
+                max / 2
+            );
+        }
+    }
+
+    const TEST_BACKOFF_BASE: Duration = Duration::from_millis(20);
+    const TEST_BACKOFF_CAP: Duration = Duration::from_millis(80);
+
+    /// A reader of blob `fake-blob` in `registry`, with no token refresh thread, which backs off
+    /// from `TEST_BACKOFF_BASE` up to `TEST_BACKOFF_CAP`.
     fn scripted_reader(id: &str, registry: &ScriptedRegistry, retry_limit: u8) -> TestReader {
         let config = RegistryConfig {
             scheme: "http".to_string(),
@@ -2666,7 +2714,11 @@ mod tests {
             scheme: Scheme::new(false),
             host: registry.addr.clone(),
             repo: "test".to_string(),
-            retry_limit,
+            retry_policy: RetryPolicy {
+                retry_limit,
+                backoff_base: TEST_BACKOFF_BASE,
+                backoff_cap: TEST_BACKOFF_CAP,
+            },
             skip_verify: false,
             blob_url_scheme: String::new(),
             blob_redirected_host: String::new(),
@@ -2703,13 +2755,29 @@ mod tests {
         }
     }
 
+    /// Answers the first `n` requests with `first`, and the rest with `rest`.
+    fn first_n<A, B>(n: usize, first: A, rest: B) -> impl Fn(&ScriptedRequest) -> String
+    where
+        A: Fn(&ScriptedRequest) -> String,
+        B: Fn(&ScriptedRequest) -> String,
+    {
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        move |req| {
+            if count.fetch_add(1, Ordering::SeqCst) < n {
+                first(req)
+            } else {
+                rest(req)
+            }
+        }
+    }
+
     #[test]
     fn test_read_fails_fast_on_404_and_403() {
         for (status, id) in [
             ("404 Not Found", "/test-read-fails-fast-404"),
             ("403 Forbidden", "/test-read-fails-fast-403"),
         ] {
-            let registry = ScriptedRegistry::start(move |_, _, _| http_response(status, &[], ""));
+            let registry = ScriptedRegistry::start(move |_| http_response(status, &[], ""));
             let reader = scripted_reader(id, &registry, 8);
             let mut buf = [0u8; 16];
             let err = reader.read(&mut buf, 0).unwrap_err();
@@ -2720,11 +2788,11 @@ mod tests {
 
     #[test]
     fn test_token_fetch_429_is_rate_limited() {
-        let registry = ScriptedRegistry::start(|_, path, addr| {
-            if path.starts_with("/token") {
-                http_response("429 Too Many Requests", &[("Retry-After", "1")], "")
+        let registry = ScriptedRegistry::start(|req| {
+            if req.path.starts_with("/token") {
+                too_many_requests(Some("1"))
             } else {
-                unauthorized(addr)
+                unauthorized(&req.addr)
             }
         });
         let reader = scripted_reader("/test-token-fetch-429", &registry, 0);
@@ -2744,5 +2812,92 @@ mod tests {
             .filter(|p| p.starts_with("/token"))
             .count();
         assert_eq!(tokens, 1);
+    }
+
+    #[test]
+    fn test_read_retries_5xx_retry_limit_times_with_backoff() {
+        let registry =
+            ScriptedRegistry::start(|_| http_response("503 Service Unavailable", &[], ""));
+        let reader = scripted_reader("/test-read-retries-5xx", &registry, 3);
+        let mut buf = [0u8; 16];
+        let err = reader.read(&mut buf, 0).unwrap_err();
+        assert_eq!(err.classify(), ErrorClass::Transient);
+        let times = registry.request_times();
+        assert_eq!(times.len(), 4);
+        assert_backoff(&times, reader.retry_policy());
+    }
+
+    #[test]
+    fn test_read_honors_retry_after_seconds() {
+        let registry =
+            ScriptedRegistry::start(first_n(1, |_| too_many_requests(Some("1")), |_| blob_ok()));
+        let reader = scripted_reader("/test-read-retry-after-seconds", &registry, 3);
+        let mut buf = [0u8; 16];
+        assert_eq!(reader.read(&mut buf, 0).unwrap(), 16);
+        assert_eq!(&buf, BLOB.as_bytes());
+
+        // The backoff alone would have waited at most TEST_BACKOFF_BASE.
+        let times = registry.request_times();
+        assert_eq!(times.len(), 2);
+        let wait = times[1] - times[0];
+        assert!(
+            wait >= Duration::from_secs(1) && wait < Duration::from_millis(1500),
+            "{wait:?}"
+        );
+    }
+
+    #[test]
+    fn test_read_honors_retry_after_date() {
+        let retry_after = |_: &ScriptedRequest| {
+            // HTTP dates have a resolution of a second, so this is 1-2 s away.
+            let date = httpdate::fmt_http_date(SystemTime::now() + Duration::from_secs(2));
+            too_many_requests(Some(&date))
+        };
+        let registry = ScriptedRegistry::start(first_n(1, retry_after, |_| blob_ok()));
+        let reader = scripted_reader("/test-read-retry-after-date", &registry, 3);
+        let mut buf = [0u8; 16];
+        assert_eq!(reader.read(&mut buf, 0).unwrap(), 16);
+
+        let times = registry.request_times();
+        assert_eq!(times.len(), 2);
+        let wait = times[1] - times[0];
+        assert!(
+            wait >= Duration::from_millis(900) && wait < Duration::from_millis(2500),
+            "{wait:?}"
+        );
+    }
+
+    #[test]
+    fn test_token_fetch_429_is_retried_with_backoff() {
+        let token = first_n(
+            2,
+            |_| too_many_requests(None),
+            |_| {
+                let body = r#"{"token":"fake-token","expires_in":3600}"#;
+                http_response("200 OK", &[("Content-Type", "application/json")], body)
+            },
+        );
+        let registry = ScriptedRegistry::start(move |req| {
+            if req.path.starts_with("/token") {
+                token(req)
+            } else if req.auth == "Bearer fake-token" {
+                blob_ok()
+            } else {
+                unauthorized(&req.addr)
+            }
+        });
+        let reader = scripted_reader("/test-token-fetch-429-retried", &registry, 3);
+        let mut buf = [0u8; 16];
+        assert_eq!(reader.read(&mut buf, 0).unwrap(), 16);
+        assert_eq!(&buf, BLOB.as_bytes());
+
+        let log = registry.log.lock().unwrap().clone();
+        let token_times: Vec<_> = log
+            .iter()
+            .filter(|(_, p)| p.starts_with("/token"))
+            .map(|(t, _)| *t)
+            .collect();
+        assert_eq!(token_times.len(), 3);
+        assert_backoff(&token_times, reader.retry_policy());
     }
 }
