@@ -60,6 +60,40 @@ impl TryFrom<String> for Keys {
     }
 }
 
+/// Replaces a credential in a value shown outside the daemon.
+pub const REDACTED: &str = "<redacted>";
+
+impl Keys {
+    /// Return `value` with any credential it holds replaced by [REDACTED].
+    ///
+    /// A registry auth value is a credential as a whole. A URL can carry one in its user info,
+    /// as in `http://user:password@proxy:3128`.
+    pub fn redact(&self, value: &str) -> String {
+        match self {
+            Keys::RegistryAuth if value.is_empty() => String::new(),
+            Keys::RegistryAuth => REDACTED.to_string(),
+            Keys::ProxyURL | Keys::DragonflySchedulerEndpoint => redact_url_userinfo(value),
+        }
+    }
+}
+
+fn redact_url_userinfo(url: &str) -> String {
+    let authority_start = url.find("://").map_or(0, |i| i + 3);
+    let authority_len = url[authority_start..]
+        .find(['/', '?', '#'])
+        .unwrap_or(url.len() - authority_start);
+    let authority = &url[authority_start..authority_start + authority_len];
+    match authority.rfind('@') {
+        Some(at) => format!(
+            "{}{}{}",
+            &url[..authority_start],
+            REDACTED,
+            &url[authority_start + at..]
+        ),
+        None => url.to_string(),
+    }
+}
+
 /// Set the value of the key.
 ///
 /// This will update the global configuration map with the given key-value pair.
@@ -309,6 +343,22 @@ pub fn get_all(id: Option<String>) -> HashMap<String, String> {
     } else {
         (**map).clone()
     }
+}
+
+/// Get all configuration entries as [get_all] does, with credentials redacted by [Keys::redact].
+pub fn get_all_redacted(id: Option<String>) -> HashMap<String, String> {
+    get_all(id)
+        .into_iter()
+        .map(|(key, value)| {
+            // Without an id, entries are keyed "<id>:<key>", and key names have no ':'.
+            let name = key.rsplit_once(':').map_or(key.as_str(), |(_, name)| name);
+            let value = match Keys::try_from(name) {
+                Ok(k) => k.redact(&value),
+                Err(_) => REDACTED.to_string(),
+            };
+            (key, value)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -614,6 +664,77 @@ mod tests {
         assert_eq!(all.get("registry_auth"), Some(&"value1".to_string()));
 
         clear();
+    }
+
+    #[test]
+    fn test_get_all_redacted_hides_registry_auth() {
+        let _guard = test_sync::TEST_LOCK.lock().unwrap();
+        clear();
+
+        // base64 of "fake-user:fake-password"
+        let auth = "ZmFrZS11c2VyOmZha2UtcGFzc3dvcmQ=";
+        set("/", &Keys::RegistryAuth, auth.to_string());
+        set("/cleared", &Keys::RegistryAuth, String::new());
+
+        let all = get_all_redacted(None);
+        assert_eq!(all.get("/:registry_auth"), Some(&REDACTED.to_string()));
+        assert_eq!(all.get("/cleared:registry_auth"), Some(&String::new()));
+        let one = get_all_redacted(Some("/".to_string()));
+        assert_eq!(one.len(), 1);
+        assert_eq!(one.get("registry_auth"), Some(&REDACTED.to_string()));
+        assert!(!format!("{all:?}{one:?}").contains(auth));
+        // The stored value is unchanged.
+        assert_eq!(get("/", &Keys::RegistryAuth), auth);
+
+        clear();
+    }
+
+    #[test]
+    fn test_get_all_redacted_hides_url_userinfo() {
+        let _guard = test_sync::TEST_LOCK.lock().unwrap();
+        clear();
+
+        set(
+            "/",
+            &Keys::ProxyURL,
+            "http://fake-user:fake-password@proxy:3128/path?q=a@b".to_string(),
+        );
+        set(
+            "/",
+            &Keys::DragonflySchedulerEndpoint,
+            "http://scheduler:8002".to_string(),
+        );
+
+        let all = get_all_redacted(Some("/".to_string()));
+        assert_eq!(
+            all.get("proxy_url"),
+            Some(&"http://<redacted>@proxy:3128/path?q=a@b".to_string())
+        );
+        assert_eq!(
+            all.get("dragonfly_scheduler_endpoint"),
+            Some(&"http://scheduler:8002".to_string())
+        );
+
+        clear();
+    }
+
+    #[test]
+    fn test_redact_url_userinfo() {
+        let proxy = Keys::ProxyURL;
+        assert_eq!(proxy.redact(""), "");
+        assert_eq!(proxy.redact("http://proxy:3128"), "http://proxy:3128");
+        assert_eq!(
+            proxy.redact("http://fake-user@proxy:3128"),
+            "http://<redacted>@proxy:3128"
+        );
+        assert_eq!(
+            proxy.redact("fake-user:fake@password@proxy:3128"),
+            "<redacted>@proxy:3128"
+        );
+        assert_eq!(
+            proxy.redact("http://proxy:3128/a@b#c@d"),
+            "http://proxy:3128/a@b#c@d"
+        );
     }
 
     #[test]

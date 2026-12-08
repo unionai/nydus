@@ -496,9 +496,11 @@ Example response:
 
 ```json
 {
-  "registry_auth": "<base64_encoded_auth>"
+  "registry_auth": "<redacted>"
 }
 ```
+
+The response never carries a credential: a set `registry_auth` reads as `<redacted>`, and user info in a URL value is replaced the same way.
 
 > **Note**: The `id` parameter specifies which mountpoint to configure. Use `/` for the root mountpoint or specify a sub-mountpoint path for multi-mount scenarios.
 

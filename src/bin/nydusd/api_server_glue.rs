@@ -341,8 +341,8 @@ impl ApiServer {
     }
 
     fn get_config(&self, id: Option<String>) -> ApiResponse {
-        let config_map = nydus_utils::config::get_all(id.as_deref().map(|s| s.to_string()));
-        let config: Config = config_map;
+        // The response must never carry a credential, such as the registry auth pushed by PUT.
+        let config: Config = nydus_utils::config::get_all_redacted(id);
         Ok(ApiResponsePayload::Config(config))
     }
 }

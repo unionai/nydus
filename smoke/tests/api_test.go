@@ -441,10 +441,10 @@ func (a *APIV1TestSuite) TestHotReloadConfig(t *testing.T) {
 	err = nydusd.UpdateConfig("/", newConfig)
 	require.NoError(t, err)
 
-	// Query configuration to verify the update
+	// Query configuration to verify the update, which must not return the credential
 	updatedConfig, err := nydusd.GetConfig("/")
 	require.NoError(t, err)
-	require.Equal(t, testAuth, updatedConfig.RegistryAuth)
+	require.Equal(t, "<redacted>", updatedConfig.RegistryAuth)
 
 	// Update with different auth value
 	testAuth2 := "dXNlcjpwYXNzd29yZA==" // base64 encoded "user:password"
@@ -457,7 +457,7 @@ func (a *APIV1TestSuite) TestHotReloadConfig(t *testing.T) {
 	// Verify the second update
 	updatedConfig2, err := nydusd.GetConfig("/")
 	require.NoError(t, err)
-	require.Equal(t, testAuth2, updatedConfig2.RegistryAuth)
+	require.Equal(t, "<redacted>", updatedConfig2.RegistryAuth)
 }
 
 func (a *APIV1TestSuite) buildLayer(t *testing.T, ctx *tool.Context, rootFs *tool.Layer) string {
