@@ -359,6 +359,12 @@ so the request keeps waiting while the host is held, up to 60.25 s in all.
 A prefetch doesn't
 wait: it fails with `HostHeld`, leaving the quota to on-demand reads.
 
+When the whole daemon stops, the reads waiting for a hold, between retries, or
+for another read's in-flight chunk stop waiting and fail at once, so the stop
+doesn't wait out a rate limit. Unmounting one filesystem leaves the reads of
+the others alone. A live upgrade's exit doesn't stop them: the old daemon
+finishes its in-flight reads before it hands over.
+
 With `retry_limit` 8, the backoff sleeps of a read add up to at most 91.5 s.
 `RetryPolicy::max_read_time()` bounds a whole read: its backoffs, plus for each
 attempt the longest hold (60.25 s) and the request timeout, 678.75 s with the

@@ -86,7 +86,7 @@ impl Slot {
     /// waiting out a backoff or a host's hold after a 429, so the wait goes on, in steps of
     /// `SINGLE_INFLIGHT_WAIT_TIMEOUT`, while the chunk is in flight, up to `max_wait` in all.
     /// Fetching the chunk instead would only send another request to a host that is rate
-    /// limiting.
+    /// limiting. Once the daemon stops its reads, the wait ends within a step.
     fn wait_for_inflight(&self, max_wait: Duration) -> StorageResult<Status> {
         let step = Duration::from_millis(SINGLE_INFLIGHT_WAIT_TIMEOUT);
         let start = Instant::now();
@@ -100,7 +100,9 @@ impl Slot {
 
         while *state == Status::Inflight {
             let now = Instant::now();
-            if now >= deadline {
+            // A stopping daemon ends the wait. The owner's own waits end too, so it fails soon and
+            // wakes this one; the check covers an owner still in a request.
+            if now >= deadline || crate::backend::stop::reads_stopped() {
                 return Err(StorageError::Timeout);
             }
             // Do not expect poisoned lock, so unwrap here.
@@ -966,6 +968,36 @@ pub(crate) mod tests {
         assert!(
             waited >= Duration::from_millis(2500) && waited < Duration::from_millis(3500),
             "{waited:?}"
+        );
+    }
+
+    #[test]
+    fn test_daemon_stop_ends_a_wait_for_an_inflight_chunk() {
+        let tmp_file = TempFile::new().unwrap();
+        let map = BlobStateMap::from(
+            IndexedChunkMap::new(tmp_file.as_path().to_str().unwrap(), 1, true).unwrap(),
+        )
+        .with_max_inflight_wait(Duration::from_secs(60));
+        let chunk = MockChunkInfo::new();
+        // A read that never finishes has the chunk in flight.
+        assert!(!map.check_ready_and_mark_pending(&chunk).unwrap());
+
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        let start = Instant::now();
+        thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                stop_tx.send(crate::backend::stop::daemon_stop()).unwrap();
+                map.check_ready_and_mark_pending(&chunk)
+            });
+            let stop = stop_rx.recv().unwrap();
+            thread::sleep(Duration::from_millis(100));
+            stop.stop();
+            assert!(matches!(waiter.join().unwrap(), Err(StorageError::Timeout)));
+        });
+        let took = start.elapsed();
+        assert!(
+            took < Duration::from_millis(SINGLE_INFLIGHT_WAIT_TIMEOUT + 1000),
+            "{took:?}"
         );
     }
 

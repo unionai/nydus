@@ -3106,6 +3106,52 @@ mod tests {
             );
         }
 
+        /// Reads while `registry`'s host is held for 30 s, stopping the wait after 100 ms with
+        /// `stop`, and returns the read's error and how long it took.
+        fn read_stopped_during_hold(
+            registry: &ScriptedRegistry,
+            reader: &RegistryReader,
+            stop: impl FnOnce() + Send,
+        ) -> (BackendError, Duration) {
+            crate::backend::hold::HOST_HOLDS.hold(
+                &registry.host(),
+                std::time::Instant::now() + Duration::from_secs(30),
+            );
+            let start = std::time::Instant::now();
+            let err = thread::scope(|scope| {
+                scope.spawn(|| {
+                    thread::sleep(Duration::from_millis(100));
+                    stop();
+                });
+                read_blob_16(reader).unwrap_err()
+            });
+            (err, start.elapsed())
+        }
+
+        #[test]
+        fn test_daemon_stop_ends_a_hold_wait() {
+            let registry = ScriptedRegistry::start(|_| blob_ok());
+            let reader = scripted_reader("/test-stop-ends-hold-wait", &registry, 8);
+            let stop = crate::backend::stop::daemon_stop();
+            let (err, took) = read_stopped_during_hold(&registry, &reader, || stop.stop());
+            assert!(err.is_disconnected(), "{err:?}");
+            assert!(took < Duration::from_secs(5), "{took:?}");
+            assert!(registry.requests().is_empty());
+        }
+
+        #[test]
+        fn test_connection_shutdown_ends_a_hold_wait() {
+            let registry = ScriptedRegistry::start(|_| blob_ok());
+            let reader = scripted_reader("/test-shutdown-ends-hold-wait", &registry, 8);
+            let (err, took) =
+                read_stopped_during_hold(&registry, &reader, || reader.request.shutdown());
+            assert!(err.is_disconnected(), "{err:?}");
+            assert!(took < Duration::from_secs(5), "{took:?}");
+            assert!(registry.requests().is_empty());
+            // Other reads in the daemon go on.
+            assert!(!crate::backend::stop::reads_stopped());
+        }
+
         #[test]
         fn test_prefetch_gives_up_on_held_host() {
             let registry = ScriptedRegistry::start(|_| blob_ok());

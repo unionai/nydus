@@ -11,6 +11,7 @@
 
 use std::io::Read;
 use std::str::FromStr;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -216,7 +217,7 @@ impl Request {
     /// up to `RETRY_AFTER_MAX` plus `HOST_HOLD_JITTER_MAX` in all, the longest one hold can take.
     /// A prefetch doesn't wait: it fails with `ConnectionError::HostHeld`, leaving the quota to
     /// on-demand reads.
-    fn wait_for_host_hold(url: &str, context: &mut BackendContext) -> RequestResult<()> {
+    fn wait_for_host_hold(&self, url: &str, context: &mut BackendContext) -> RequestResult<()> {
         let Some(host) = host_key(url) else {
             return Ok(());
         };
@@ -235,7 +236,12 @@ impl Request {
                 "{} is rate limited, waiting {:?} to send {} {}",
                 host, wait, context.method, url
             );
-            std::thread::sleep(wait);
+            let shut_down = || self.connection.shutdown.load(Ordering::Acquire);
+            if !crate::backend::stop::sleep(wait, shut_down) {
+                // The connection is shut down or the daemon is stopping: fail as a request on a
+                // shut-down connection does.
+                return Err(RequestError::Connection(ConnectionError::Disconnected));
+            }
             waited += wait;
             context.hold_wait += wait;
         }
@@ -274,7 +280,7 @@ impl Request {
                 self.proxy_config.url.is_empty(),
                 url,
             );
-            Self::wait_for_host_hold(url, context)?;
+            self.wait_for_host_hold(url, context)?;
             return self
                 .connection
                 .call_with_proxy_control(

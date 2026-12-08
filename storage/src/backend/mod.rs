@@ -67,6 +67,7 @@ pub mod qps;
     feature = "backend-http-proxy",
 ))]
 pub mod request;
+pub mod stop;
 #[cfg(feature = "backend-oss")]
 pub mod url_encoding;
 
@@ -635,8 +636,8 @@ fn retry_direct(
         retry_count,
         wait
     );
-    sleep(wait);
-    true
+    // A stopping daemon gives up the retry, and the read fails with the error it has.
+    self::stop::sleep(wait, || false)
 }
 
 pub trait BlobReader: Send + Sync {
@@ -1162,6 +1163,40 @@ mod tests {
                 "retry {n} waited {wait:?}"
             );
         }
+        metrics.release().unwrap();
+    }
+
+    #[test]
+    fn test_daemon_stop_ends_a_backoff() {
+        let metrics = BackendMetrics::new("test-stop-ends-backoff", "test");
+        let stop = self::stop::daemon_stop();
+        let mut attempts = 0;
+        let start = std::time::Instant::now();
+        let result: BackendResult<usize> = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                stop.stop();
+            });
+            // Backoffs of the default policy, which add up to over a minute at retry_limit 8.
+            retry_op(
+                &metrics,
+                &mut BackendContext::default(),
+                1024,
+                RetryPolicy::new(8),
+                |_ctx| {
+                    attempts += 1;
+                    Err(BackendError::Unsupported("transient".to_string()))
+                },
+            )
+        });
+        assert!(result.is_err());
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+        // The stop gives up the retry it was waiting to make.
+        assert!(attempts <= 2, "{attempts}");
         metrics.release().unwrap();
     }
 

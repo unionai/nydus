@@ -508,6 +508,8 @@ impl Connection {
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.health_checker_stop.stop();
+        // A request waiting for its host's hold ends its wait.
+        crate::backend::stop::notify();
     }
 
     #[allow(clippy::too_many_arguments)]

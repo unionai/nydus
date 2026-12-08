@@ -113,12 +113,16 @@ pub trait NydusDaemon: DaemonStateMachineSubscriber + Send + Sync {
     /// Stop the daemon object.
     fn stop(&self) {}
     /// Trigger `Stop` transition event to stop the daemon.
+    ///
+    /// The whole daemon is stopping, so first end the reads waiting out a registry's rate limit:
+    /// the stop joins the service threads, and a read could otherwise hold one for minutes.
     fn trigger_stop(&self) -> Result<()> {
         let s = self.get_state();
 
         if s == DaemonState::STOPPED {
             return Ok(());
         }
+        nydus_storage::backend::stop::stop_reads();
 
         if s == DaemonState::RUNNING {
             self.on_event(DaemonStateMachineInput::Stop)?;
