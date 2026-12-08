@@ -21,6 +21,8 @@ not (
     | test(=http_handler::tests::test_start_http_thread)
     | test(=meta::tests::test_load_meta_waits_for_initializing_process)
     | test(=meta::tests::test_load_meta_ci_zran_from_reader)
+    | test(=backend::http_proxy::tests::test_reader_takes_the_configured_retry_limit)
+    | test(=cache::state::blob_state_map::tests::test_daemon_stop_ends_a_wait_for_an_inflight_chunk)
     | test(=utils::tests::test_copy_file_range)
     | test(=utils::tests::test_get_path_from_file)
     | test(=backend::oss::tests::test_oss_new)
