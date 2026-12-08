@@ -549,9 +549,12 @@ fn retry_through_proxy(
     // 4. An error a retry can't fix, such as a 404 or a shut-down connection. A shut-down
     //    connection fails every retry too: retrying it only holds the caller (and any lock it
     //    holds) through the QPS limiter's waits.
+    // 5. A prefetch not sent because its host is held. An on-demand read gets `HostHeld` only
+    //    after waiting out the longest hold, and its retry waits for the hold again.
     let final_error = proxy_forbidden
         || (proxy_limited && is_prefetch)
-        || matches!(class, ErrorClass::FailFast | ErrorClass::HostHeld);
+        || *class == ErrorClass::FailFast
+        || (is_prefetch && *class == ErrorClass::HostHeld);
     if *retry_count == 0 || final_error {
         return false;
     }
@@ -1096,6 +1099,30 @@ mod tests {
     }
 
     /// `RetryPolicy::new(retry_limit)` with a backoff short enough for tests.
+    #[test]
+    fn test_retry_through_proxy_retries_a_held_host_only_on_demand() {
+        let err = BackendError::Unsupported("held".to_string());
+        let mut retry_count = 3;
+        assert!(retry_through_proxy(
+            &mut BackendContext::default(),
+            &err,
+            &ErrorClass::HostHeld,
+            false,
+            &mut retry_count,
+        ));
+        assert_eq!(retry_count, 2);
+
+        let mut retry_count = 1;
+        assert!(!retry_through_proxy(
+            &mut BackendContext::default(),
+            &err,
+            &ErrorClass::HostHeld,
+            true,
+            &mut retry_count,
+        ));
+        assert_eq!(retry_count, 1);
+    }
+
     fn fast_policy(retry_limit: u8) -> RetryPolicy {
         RetryPolicy {
             retry_limit,
