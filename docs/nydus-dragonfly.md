@@ -264,8 +264,14 @@ determine the retry strategy:
 
 ## Retry Strategy
 
-`retry_op()` orchestrates retries with proxy-aware fallback. The retry budget
-and behavior differ based on the request source:
+`retry_op()` orchestrates retries with proxy-aware fallback. The policy for a
+read is chosen at its first failure: if that attempt went through the proxy,
+the read follows the table below until it succeeds or gives up, including the
+attempts that fall back to the source. Otherwise it follows
+[Reads Without a Proxy](#reads-without-a-proxy).
+
+For reads through the proxy, the retry budget and behavior differ based on the
+request source:
 
 | | On-Demand | Prefetch |
 |---|-----------|----------|
@@ -287,7 +293,7 @@ requests, the budget drops to 0 (immediate failure).
 ### Retry Flow
 
 ```
-retry_op(metrics, context, data_len, op)
+retry_op(metrics, context, data_len, policy, op)
   |
   for each attempt:
   |
@@ -325,6 +331,37 @@ retry_op(metrics, context, data_len, op)
 Note: The "last attempt + OnDemand" and "prefetch sleep" branches are mutually
 exclusive. Prefetch requests on their last retry only sleep -- they never enter
 the proxy-disable + QPS acquire path because that branch requires `!is_prefetch`.
+
+### Reads Without a Proxy
+
+A read that doesn't go through the proxy follows the backend's `RetryPolicy`,
+built from its `retry_limit`. `BackendError::classify()` sorts errors into:
+
+| Class | Errors | On-demand | Prefetch |
+|---|---|---|---|
+| `FailFast` | 4xx other than 429, malformed URL, shut-down connection | No retry | No retry |
+| `RateLimited` | 429, including from a redirected blob URL or the auth server | Hold the host, retry | Hold the host, give up |
+| `HostHeld` | Prefetch not sent because its host is held | (never) | Give up |
+| `Transient` | Anything else: connection errors, timeouts, 5xx, short reads | Back off, retry | Retry once after 100ms-1s |
+
+An on-demand read retries `retry_limit` times; 0 means no retry. Before retry
+`n` it waits for a duration drawn with equal jitter from `[d/2, d]`, where
+`d = min(30 s, 500 ms * 2^n)`. These reads never go through the QPS limiter.
+
+A 429 holds the host that answered, as `host:port`, until its `Retry-After`
+(seconds or an HTTP date, at most 60 s) or, without one, the read's next
+backoff. The holds are shared by every backend in the process, only move
+forward, and aren't ended early by a success. Before sending a request
+directly, `Request::call()` waits once for its host's hold to end, plus a
+jitter of up to a quarter of the wait and at most 250 ms. A prefetch doesn't
+wait: it fails with `HostHeld`, leaving the quota to on-demand reads.
+
+With `retry_limit` 8, the backoff sleeps of a read add up to at most 91.5 s.
+When every attempt gets a 429 with `Retry-After` of 60 s or more, a read waits
+at most 9 x 60.25 s.
+
+Backend metrics count 429s (`read_rate_limited`) and hold waits
+(`read_hold_waits`, `read_hold_wait_millis_total`).
 
 ### QPS Limiting on Fallback
 
