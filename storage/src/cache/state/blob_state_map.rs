@@ -173,10 +173,16 @@ where
     }
 
     fn check_ready_and_mark_pending(&self, chunk: &dyn BlobChunkInfo) -> StorageResult<bool> {
-        let mut ready = self.c.is_ready(chunk).map_err(StorageError::CacheIndex)?;
+        self.check_ready_and_mark_pending_id(chunk)
+            .map(|id| id.is_none())
+    }
 
-        if ready {
-            return Ok(true);
+    fn check_ready_and_mark_pending_id(
+        &self,
+        chunk: &dyn BlobChunkInfo,
+    ) -> StorageResult<Option<u64>> {
+        if self.c.is_ready(chunk).map_err(StorageError::CacheIndex)? {
+            return Ok(None);
         }
 
         let index = C::get_index(chunk);
@@ -196,17 +202,19 @@ where
             } else {
                 // Check if the chunk is ready in local cache again. It should be READY
                 // since wait_for_inflight must return OK in this branch by one more check.
-                self.check_ready_and_mark_pending(chunk)
+                self.check_ready_and_mark_pending_id(chunk)
             }
         } else {
             // Double check to close the window where prior slot was just removed after backend IO
             // returned.
             if self.c.is_ready(chunk).map_err(StorageError::CacheIndex)? {
-                ready = true;
+                Ok(None)
             } else {
-                guard.insert(index, Arc::new(Slot::new()));
+                let slot = Arc::new(Slot::new());
+                let id = slot.id;
+                guard.insert(index, slot);
+                Ok(Some(id))
             }
-            Ok(ready)
         }
     }
 
@@ -969,12 +977,17 @@ pub(crate) mod tests {
         );
         let chunk = MockChunkInfo::new();
 
-        assert!(!map.check_ready_and_mark_pending(&chunk).unwrap());
-        let first = map.pending_id(&chunk).unwrap();
+        let first = map
+            .check_ready_and_mark_pending_id(&chunk)
+            .unwrap()
+            .unwrap();
+        assert_eq!(map.pending_id(&chunk), Some(first));
         // The first read's mark is released, and a second read marks the chunk pending.
         map.clear_pending(&chunk);
-        assert!(!map.check_ready_and_mark_pending(&chunk).unwrap());
-        let second = map.pending_id(&chunk).unwrap();
+        let second = map
+            .check_ready_and_mark_pending_id(&chunk)
+            .unwrap()
+            .unwrap();
         assert_ne!(first, second);
 
         // Releasing the first mark again leaves the second read's mark.
@@ -983,6 +996,10 @@ pub(crate) mod tests {
         map.clear_pending_id(&chunk, second);
         assert!(!map.is_pending(&chunk).unwrap());
         assert_eq!(map.pending_id(&chunk), None);
+
+        // A ready chunk isn't marked.
+        map.set_ready_and_clear_pending(&chunk).unwrap();
+        assert_eq!(map.check_ready_and_mark_pending_id(&chunk).unwrap(), None);
     }
 
     #[test]

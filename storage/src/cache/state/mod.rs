@@ -97,6 +97,18 @@ pub trait ChunkMap: Any + Send + Sync {
         None
     }
 
+    /// Like check_ready_and_mark_pending(), but returns `Ok(None)` if the chunk is ready, and
+    /// otherwise the id of the pending mark it made, for clear_pending_id(). The id is taken as
+    /// the mark is made, so it can't be another reader's.
+    fn check_ready_and_mark_pending_id(
+        &self,
+        chunk: &dyn BlobChunkInfo,
+    ) -> StorageResult<Option<u64>> {
+        // Without ids, no mark is released by id.
+        self.check_ready_and_mark_pending(chunk)
+            .map(|ready| (!ready).then_some(u64::MAX))
+    }
+
     /// Clear the pending state of the chunk if `id` still names its pending mark, and leave a mark
     /// that another reader made since alone.
     fn clear_pending_id(&self, _chunk: &dyn BlobChunkInfo, _id: u64) {}

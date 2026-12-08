@@ -1211,7 +1211,8 @@ impl FileCacheEntry {
             total_read += self
                 .dispatch_one_range(req, &mut cursor, &mut state)
                 .inspect_err(|_e| {
-                    for req in requests.iter().skip(idx) {
+                    // dispatch_one_range() released what it marked in the failed range.
+                    for req in requests.iter().skip(idx + 1) {
                         for chunk in req.chunks.iter() {
                             self.update_chunk_pending_status(chunk.as_ref(), false);
                         }
@@ -1257,12 +1258,13 @@ impl FileCacheEntry {
         let mut blob_cci = BlobCCI::new();
         for (i, chunk) in req.chunks.iter().enumerate() {
             #[allow(unused_mut)]
-            let mut is_ready = match self.chunk_map.check_ready_and_mark_pending(chunk.as_ref()) {
-                Ok(true) => true,
-                Ok(false) => {
-                    if let Some(id) = self.chunk_map.pending_id(chunk.as_ref()) {
-                        claimed.push((chunk.clone(), id));
-                    }
+            let mut is_ready = match self
+                .chunk_map
+                .check_ready_and_mark_pending_id(chunk.as_ref())
+            {
+                Ok(None) => true,
+                Ok(Some(id)) => {
+                    claimed.push((chunk.clone(), id));
                     false
                 }
                 // Retry if waiting for inflight IO timeouts. The chunk stays marked pending by
