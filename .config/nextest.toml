@@ -20,6 +20,7 @@ not (
     | test(=filemap::tests::test_file_map_error)
     | test(=http_handler::tests::test_start_http_thread)
     | test(=meta::tests::test_load_meta_waits_for_initializing_process)
+    | test(=meta::tests::test_load_meta_ci_zran_from_reader)
     | test(=utils::tests::test_copy_file_range)
     | test(=utils::tests::test_get_path_from_file)
     | test(=backend::oss::tests::test_oss_new)
