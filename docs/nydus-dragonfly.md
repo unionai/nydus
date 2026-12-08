@@ -341,7 +341,7 @@ built from its `retry_limit`. `BackendError::classify()` sorts errors into:
 |---|---|---|---|
 | `FailFast` | 4xx other than 408 and 429, malformed URL, shut-down connection | No retry | No retry |
 | `RateLimited` | 429, including from a redirected blob URL or the auth server | Hold the host, retry | Hold the host, give up |
-| `HostHeld` | Prefetch not sent because its host is held | (never) | Give up |
+| `HostHeld` | Request not sent because its host is held: a prefetch's at once, an on-demand read's after 60.25 s | Retry, waiting for the hold | Give up |
 | `Transient` | Anything else: connection errors, timeouts, 408, 5xx, short reads | Back off, retry | Retry once after 100ms-1s |
 
 An on-demand read retries `retry_limit` times; 0 means no retry. Before retry
@@ -355,9 +355,11 @@ forward, and aren't ended early by a success. Before sending a request
 directly, `Request::call()` waits for its host's hold to end, plus a jitter
 of up to a quarter of the wait and at most 250 ms. Since each 429 sets the
 hold from when it arrives, 429s landing during the wait can push the hold out,
-so the request keeps waiting while the host is held, up to 60.25 s in all.
-A prefetch doesn't
-wait: it fails with `HostHeld`, leaving the quota to on-demand reads.
+so the request keeps waiting while the host is held, up to 60.25 s in all. If
+the host is still held then, the request isn't sent: it fails with `HostHeld`,
+which spends one of the read's retries without spending any of the registry's
+quota, and the retry waits for the hold again. A prefetch doesn't wait: it
+fails with `HostHeld` at once, leaving the quota to on-demand reads.
 
 When the whole daemon stops, the reads waiting for a hold, between retries, or
 for another read's in-flight chunk stop waiting and fail at once, so the stop

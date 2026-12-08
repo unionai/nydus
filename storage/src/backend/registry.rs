@@ -3153,6 +3153,42 @@ mod tests {
         }
 
         #[test]
+        fn test_read_sends_nothing_into_a_hold_extended_past_its_wait() {
+            let registry = ScriptedRegistry::start(|_| blob_ok());
+            let reader = scripted_reader("/test-hold-extended-past-wait", &registry, 8);
+            let host = registry.host();
+            // Each request waits at most 300 ms for the hold, instead of 60.25 s.
+            request::LONGEST_HOLD_WAIT.with(|l| l.set(Some(Duration::from_millis(300))));
+            let start = std::time::Instant::now();
+            let end = start + Duration::from_millis(1500);
+            crate::backend::hold::HOST_HOLDS.hold(&host, start + Duration::from_millis(200));
+
+            thread::scope(|scope| {
+                // 429s keep landing, each pushing the hold out, until 1.5 s.
+                scope.spawn(|| {
+                    while std::time::Instant::now() + Duration::from_millis(200) < end {
+                        crate::backend::hold::HOST_HOLDS.hold(
+                            &host,
+                            std::time::Instant::now() + Duration::from_millis(200),
+                        );
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                });
+                assert_eq!(read_blob_16(&reader).unwrap(), BLOB.as_bytes());
+            });
+            request::LONGEST_HOLD_WAIT.with(|l| l.set(None));
+
+            // Nothing was sent into the hold: one request, after it ended.
+            let times = registry.request_times();
+            assert_eq!(times.len(), 1);
+            assert!(
+                times[0] + Duration::from_millis(250) >= end,
+                "{:?}",
+                times[0] - start
+            );
+        }
+
+        #[test]
         fn test_prefetch_gives_up_on_held_host() {
             let registry = ScriptedRegistry::start(|_| blob_ok());
             let reader = scripted_reader("/test-prefetch-held-host", &registry, 8);

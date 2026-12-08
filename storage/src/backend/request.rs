@@ -138,6 +138,22 @@ fn parse_custom_headers_from_env() -> HeaderMap {
     custom_headers
 }
 
+/// The longest a request waits for its host's hold: the longest one hold can take.
+fn longest_hold_wait() -> Duration {
+    #[cfg(test)]
+    if let Some(longest) = LONGEST_HOLD_WAIT.with(|l| l.get()) {
+        return longest;
+    }
+    RETRY_AFTER_MAX + HOST_HOLD_JITTER_MAX
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lets a test shorten the longest hold wait of the requests its thread sends.
+    pub(crate) static LONGEST_HOLD_WAIT: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Unified request layer that wraps `Connection` and adds Dragonfly SDK routing.
 #[derive(Debug)]
 pub struct Request {
@@ -215,13 +231,14 @@ impl Request {
     /// If `url`'s host is held after a 429, waits for the hold to end, plus a jitter. A 429 that
     /// arrives during the wait can push the hold out, so the wait goes on while the host is held,
     /// up to `RETRY_AFTER_MAX` plus `HOST_HOLD_JITTER_MAX` in all, the longest one hold can take.
-    /// A prefetch doesn't wait: it fails with `ConnectionError::HostHeld`, leaving the quota to
-    /// on-demand reads.
+    /// If the host is still held then, the request isn't sent and fails with
+    /// `ConnectionError::HostHeld`, which an on-demand read retries. A prefetch doesn't wait: it
+    /// fails with `HostHeld` at once, leaving the quota to on-demand reads.
     fn wait_for_host_hold(&self, url: &str, context: &mut BackendContext) -> RequestResult<()> {
         let Some(host) = host_key(url) else {
             return Ok(());
         };
-        let longest = RETRY_AFTER_MAX + HOST_HOLD_JITTER_MAX;
+        let longest = longest_hold_wait();
         let mut waited = Duration::ZERO;
         while let Some(wait) = HOST_HOLDS.wait(&host) {
             if context.request_source == crate::backend::RequestSource::Prefetch {
@@ -230,7 +247,14 @@ impl Request {
             }
             let wait = wait.min(longest.saturating_sub(waited));
             if wait.is_zero() {
-                break;
+                // The hold outlasted the longest one hold can take, because later 429s keep
+                // extending it. Sending now would only get another 429: report the host held
+                // instead, which retry_op() retries without sending.
+                debug!(
+                    "{} is still rate limited after {:?}, not sending {}",
+                    host, waited, url
+                );
+                return Err(RequestError::Connection(ConnectionError::HostHeld(host)));
             }
             warn!(
                 "{} is rate limited, waiting {:?} to send {} {}",

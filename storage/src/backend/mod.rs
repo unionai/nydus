@@ -193,7 +193,8 @@ pub enum ErrorClass {
         host: Option<String>,
         retry_after: Option<Duration>,
     },
-    /// A prefetch read wasn't sent because its host is held after a 429.
+    /// A request wasn't sent because its host is held after a 429: a prefetch's at once, an
+    /// on-demand read's after waiting the longest one hold can take.
     HostHeld,
     /// Anything else, such as a connection error, a timeout, a 408, a 5xx or a short read.
     Transient,
@@ -591,7 +592,9 @@ fn retry_through_proxy(
 ///   `RetryPolicy::backoff(n)`, `n` being the retries made. The next request to that host, from any
 ///   read, waits for the hold to end.
 /// - An on-demand read is retried `RetryPolicy::retry_limit` times. After a 429 the retry waits
-///   for the hold; after another error it waits `RetryPolicy::backoff(n)`.
+///   for the hold; after another error it waits `RetryPolicy::backoff(n)`. A request whose host
+///   stayed held past the longest hold fails with `HostHeld` without sending, and its retry waits
+///   for the hold again.
 /// - A prefetch read yields the host's quota to on-demand reads: it gives up on a 429, and on
 ///   finding its host held, which `Request::call()` reports as `HostHeld` without sending. It
 ///   retries another error once, after a random 100ms-1s.
@@ -602,7 +605,7 @@ fn retry_direct(
     retry_count: &mut u32,
     retries: &mut u32,
 ) -> bool {
-    if matches!(class, ErrorClass::FailFast | ErrorClass::HostHeld) {
+    if class == ErrorClass::FailFast || (is_prefetch && class == ErrorClass::HostHeld) {
         return false;
     }
     let backoff = policy.backoff(*retries);
@@ -625,7 +628,7 @@ fn retry_direct(
     let wait = match class {
         _ if is_prefetch => random_duration(100, 1000),
         // Request::call() waits for the host's hold before it sends the retry.
-        ErrorClass::RateLimited { host: Some(_), .. } => Duration::ZERO,
+        ErrorClass::RateLimited { host: Some(_), .. } | ErrorClass::HostHeld => Duration::ZERO,
         ErrorClass::RateLimited { .. } => hold.unwrap_or(backoff),
         _ => backoff,
     };
