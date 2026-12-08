@@ -458,6 +458,13 @@ func (a *APIV1TestSuite) TestHotReloadConfig(t *testing.T) {
 	updatedConfig2, err := nydusd.GetConfig("/")
 	require.NoError(t, err)
 	require.Equal(t, "<redacted>", updatedConfig2.RegistryAuth)
+
+	// An update for an id that no mounted filesystem uses must fail and store nothing
+	err = nydusd.UpdateConfig("/not-mounted", newConfig)
+	require.Error(t, err)
+	unmountedConfig, err := nydusd.GetConfig("/not-mounted")
+	require.NoError(t, err)
+	require.Empty(t, unmountedConfig.RegistryAuth)
 }
 
 func (a *APIV1TestSuite) buildLayer(t *testing.T, ctx *tool.Context, rootFs *tool.Layer) string {

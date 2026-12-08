@@ -142,6 +142,8 @@ pub enum DaemonErrorKind {
     UpgradeManager(String),
     /// Unsupported requests.
     Unsupported,
+    /// The request's arguments are invalid.
+    InvalidArguments(String),
 }
 
 /// Kinds for metrics related error messages.

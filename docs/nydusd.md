@@ -502,7 +502,9 @@ Example response:
 
 The response never carries a credential: a set `registry_auth` reads as `<redacted>`, and user info in a URL value is replaced the same way.
 
-> **Note**: The `id` parameter specifies which mountpoint to configure. Use `/` for the root mountpoint or specify a sub-mountpoint path for multi-mount scenarios.
+> **Note**: The `id` parameter specifies which mountpoint to configure. Use `/` for the root mountpoint or specify a sub-mountpoint path for multi-mount scenarios. A daemon serving fscache or a blob cache uses `/`.
+>
+> `PUT` requires `id`, and fails with `400 Bad Request` and changes nothing when no RAFS filesystem is mounted at `id` or when the body has an unknown field.
 
 #### Supported Configuration Fields
 

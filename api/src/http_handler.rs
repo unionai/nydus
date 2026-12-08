@@ -69,7 +69,9 @@ pub(crate) fn translate_status_code(e: &ApiError) -> StatusCode {
         ApiError::DaemonAbnormal(kind) | ApiError::MountFilesystem(kind) => match kind {
             DaemonErrorKind::NotReady => StatusCode::ServiceUnavailable,
             DaemonErrorKind::Unsupported => StatusCode::NotImplemented,
-            DaemonErrorKind::UnexpectedEvent(_) => StatusCode::BadRequest,
+            DaemonErrorKind::UnexpectedEvent(_) | DaemonErrorKind::InvalidArguments(_) => {
+                StatusCode::BadRequest
+            }
             _ => StatusCode::InternalServerError,
         },
         ApiError::Metrics(MetricsErrorKind::Stats(MetricsError::NoCounter)) => StatusCode::NotFound,
@@ -424,6 +426,12 @@ mod tests {
             translate_status_code(&ApiError::DaemonAbnormal(DaemonErrorKind::UnexpectedEvent(
                 "ev".into()
             ))),
+            StatusCode::BadRequest
+        );
+        assert_eq!(
+            translate_status_code(&ApiError::DaemonAbnormal(
+                DaemonErrorKind::InvalidArguments("arg".into())
+            )),
             StatusCode::BadRequest
         );
         // Other DaemonErrorKind → InternalServerError

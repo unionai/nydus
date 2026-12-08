@@ -91,6 +91,14 @@ impl FsBackendCollection {
     pub fn del(&mut self, id: &str) {
         self.0.remove(id);
     }
+
+    /// Whether a RAFS filesystem is mounted at `mountpoint`. Its storage backends take the
+    /// mountpoint as their id.
+    pub fn is_rafs_mountpoint(&self, mountpoint: &str) -> bool {
+        self.0
+            .get(mountpoint)
+            .is_some_and(|desc| desc.backend_type == FsBackendType::Rafs)
+    }
 }
 
 /// Abstract interfaces for filesystem service provider.
@@ -442,6 +450,46 @@ mod tests {
 
         col.del("test");
         assert_eq!(col.0.len(), 0);
+    }
+
+    #[test]
+    fn it_should_tell_rafs_mountpoints() {
+        let mut col: FsBackendCollection = Default::default();
+        let config = r#"{
+                "version": 2,
+                "id": "factory1",
+                "backend": {
+                    "type": "localfs",
+                    "localfs": {
+                        "dir": "/tmp/nydus"
+                    }
+                },
+                "cache": {
+                    "type": "dummycache"
+                },
+                "metadata_path": "/tmp/nydus/bootstrap1"
+            }"#;
+        for (mountpoint, fs_type) in [
+            ("/", FsBackendType::Rafs),
+            ("/passthrough", FsBackendType::PassthroughFs),
+        ] {
+            let cmd = FsBackendMountCmd {
+                fs_type,
+                config: config.to_string(),
+                mountpoint: mountpoint.to_string(),
+                source: "testsource".to_string(),
+                prefetch_files: None,
+            };
+            col.add(mountpoint, &cmd).unwrap();
+        }
+
+        assert!(col.is_rafs_mountpoint("/"));
+        assert!(!col.is_rafs_mountpoint("/passthrough"));
+        assert!(!col.is_rafs_mountpoint("/unmounted"));
+        assert!(!col.is_rafs_mountpoint(""));
+
+        col.del("/");
+        assert!(!col.is_rafs_mountpoint("/"));
     }
 
     #[test]

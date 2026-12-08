@@ -327,17 +327,17 @@ impl ApiServer {
     }
 
     fn update_config(&self, id: Option<String>, config: Config) -> ApiResponse {
-        use std::convert::TryFrom;
-
-        let use_id = id.as_deref().unwrap_or("");
-        for (key_type, value) in config.iter() {
-            if let Ok(keys) = nydus_utils::config::Keys::try_from(key_type.as_str()) {
-                nydus_utils::config::set(use_id, &keys, value.clone());
-            } else {
-                return Err(ApiError::ResponsePayloadType);
-            }
-        }
-        Ok(ApiResponsePayload::Empty)
+        let d = self.get_daemon_object()?;
+        let fs_service = d.get_default_fs_service();
+        let has_blob_cache_mgr = d.get_blob_cache_mgr().is_some();
+        update_config(id, &config, |id| {
+            // Backends of a RAFS mount take its mountpoint as their id, and backends of the blob
+            // cache manager (fscache and singleton daemons) take "/".
+            fs_service
+                .as_ref()
+                .is_some_and(|s| s.backend_collection().is_rafs_mountpoint(id))
+                || (has_blob_cache_mgr && id == "/")
+        })
     }
 
     fn get_config(&self, id: Option<String>) -> ApiResponse {
@@ -345,6 +345,32 @@ impl ApiServer {
         let config: Config = nydus_utils::config::get_all_redacted(id);
         Ok(ApiResponsePayload::Config(config))
     }
+}
+
+/// Store `config` for the storage backends whose id is `id`.
+///
+/// Fails, and stores nothing, without an id, with an id no backend uses, or with an unknown key:
+/// a stored value that no backend reads would make the update look applied when it isn't.
+fn update_config(
+    id: Option<String>,
+    config: &Config,
+    is_backend_id: impl FnOnce(&str) -> bool,
+) -> ApiResponse {
+    let invalid = |msg: String| ApiError::DaemonAbnormal(DaemonErrorKind::InvalidArguments(msg));
+    let id = id.ok_or_else(|| invalid("'id' should be specified in query string".to_string()))?;
+    let mut updates = Vec::with_capacity(config.len());
+    for (key, value) in config.iter() {
+        let key = nydus_utils::config::Keys::try_from(key.as_str())
+            .map_err(|_| invalid(format!("unknown configuration key {key:?}")))?;
+        updates.push((key, value.clone()));
+    }
+    if !is_backend_id(&id) {
+        return Err(invalid(format!("no filesystem is mounted with id {id:?}")));
+    }
+    for (key, value) in updates {
+        nydus_utils::config::set(&id, &key, value);
+    }
+    Ok(ApiResponsePayload::Empty)
 }
 
 struct ApiServerHandler {
@@ -459,5 +485,72 @@ impl ApiServerController {
         if let Some(apisock) = self.sock.as_ref() {
             std::fs::remove_file(apisock).unwrap_or_default();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nydus_utils::config::{self, Keys};
+
+    // base64 of "fake-user:fake-password"
+    const FAKE_AUTH: &str = "ZmFrZS11c2VyOmZha2UtcGFzc3dvcmQ=";
+    // base64 of "old-user:old-password"
+    const OLD_AUTH: &str = "b2xkLXVzZXI6b2xkLXBhc3N3b3Jk";
+
+    fn auth_config(value: &str) -> Config {
+        Config::from([("registry_auth".to_string(), value.to_string())])
+    }
+
+    fn is_invalid_arguments(resp: ApiResponse) -> bool {
+        matches!(
+            resp,
+            Err(ApiError::DaemonAbnormal(DaemonErrorKind::InvalidArguments(
+                _
+            )))
+        )
+    }
+
+    #[test]
+    fn test_update_config_stores_for_mounted_id() {
+        let id = "/update-config-mounted";
+        let resp = update_config(Some(id.to_string()), &auth_config(FAKE_AUTH), |i| i == id);
+        assert!(matches!(resp, Ok(ApiResponsePayload::Empty)));
+        assert_eq!(config::get(id, &Keys::RegistryAuth), FAKE_AUTH);
+        config::remove(id, &Keys::RegistryAuth);
+    }
+
+    #[test]
+    fn test_update_config_requires_id() {
+        // Without an id, the value used to be stored under the empty id, which no backend uses.
+        let resp = update_config(None, &auth_config(FAKE_AUTH), |_| true);
+        assert!(is_invalid_arguments(resp));
+        assert!(!config::contains_key("", &Keys::RegistryAuth));
+    }
+
+    #[test]
+    fn test_update_config_rejects_unmounted_id() {
+        let mounted = "/update-config-unmounted-a";
+        let unmounted = "/update-config-unmounted-b";
+        config::set(mounted, &Keys::RegistryAuth, OLD_AUTH.to_string());
+
+        let resp = update_config(Some(unmounted.to_string()), &auth_config(FAKE_AUTH), |i| {
+            i == mounted
+        });
+        assert!(is_invalid_arguments(resp));
+        assert!(!config::contains_key(unmounted, &Keys::RegistryAuth));
+        assert_eq!(config::get(mounted, &Keys::RegistryAuth), OLD_AUTH);
+        config::remove(mounted, &Keys::RegistryAuth);
+    }
+
+    #[test]
+    fn test_update_config_rejects_unknown_key_without_storing_any() {
+        let id = "/update-config-unknown-key";
+        let mut conf = auth_config(FAKE_AUTH);
+        conf.insert("no_such_key".to_string(), "value".to_string());
+
+        let resp = update_config(Some(id.to_string()), &conf, |i| i == id);
+        assert!(is_invalid_arguments(resp));
+        assert!(!config::contains_key(id, &Keys::RegistryAuth));
     }
 }
