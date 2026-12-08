@@ -5,6 +5,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::Result;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -345,7 +346,7 @@ impl AnonymousFile {
     }
 
     fn publish(&self, filename: &Path) -> Result<()> {
-        fs::hard_link(self.0.as_path(), filename)
+        std::fs::hard_link(self.0.as_path(), filename)
     }
 }
 
