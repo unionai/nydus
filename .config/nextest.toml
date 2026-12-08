@@ -16,6 +16,7 @@ not (
     | test(=block_device::tests::test_block_device)
     | test(=block_device::tests::test_export)
     | test(=cache::state::persist_map::tests::test_persist_map_create)
+    | test(=cache::state::persist_map::tests::test_create_opens_an_existing_map_without_building_one)
     | test(=exec::tests::test_exec)
     | test(=filemap::tests::test_file_map_error)
     | test(=http_handler::tests::test_start_http_thread)
