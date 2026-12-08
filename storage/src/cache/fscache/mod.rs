@@ -276,11 +276,14 @@ impl FileCacheEntry {
             ));
         };
 
-        let chunk_map = Arc::new(BlobStateMap::from(IndexedChunkMap::new(
-            &format!("{blob_file_path}{BLOB_DATA_FILE_SUFFIX}"),
-            blob_info.chunk_count(),
-            false,
-        )?));
+        let chunk_map = Arc::new(
+            BlobStateMap::from(IndexedChunkMap::new(
+                &format!("{blob_file_path}{BLOB_DATA_FILE_SUFFIX}"),
+                blob_info.chunk_count(),
+                false,
+            )?)
+            .with_max_inflight_wait(reader.retry_policy().max_read_time()),
+        );
         Self::restore_chunk_map(blob_info.clone(), file.clone(), &meta, &chunk_map);
 
         let mut blob_data_file_path = String::new();

@@ -29,7 +29,7 @@ use nydus_utils::{compress, digest, round_up_usize, DelayType, Delayer, FileRang
 use tokio::runtime::Runtime;
 
 use crate::backend::BlobReader;
-use crate::cache::state::ChunkMap;
+use crate::cache::state::{ChunkMap, PrefetchOwner};
 use crate::cache::worker::{AsyncPrefetchConfig, AsyncPrefetchMessage, AsyncWorkerMgr};
 use crate::cache::{BlobCache, BlobIoMergeState, CasMgr};
 use crate::device::{
@@ -754,6 +754,7 @@ impl BlobCache for FileCacheEntry {
     }
 
     fn prefetch_range(&self, range: &BlobIoRange) -> Result<usize> {
+        let _owner = PrefetchOwner::enter(true);
         let mut pending = Vec::with_capacity(range.chunks.len());
         if !self.chunk_map.is_persist() {
             let mut d_size = 0;
@@ -1041,6 +1042,7 @@ impl FileCacheEntry {
     fn do_fetch_chunks(&self, chunks: &[Arc<dyn BlobChunkInfo>], prefetch: bool) -> Result<()> {
         // Validate input parameters.
         assert!(!chunks.is_empty());
+        let _owner = PrefetchOwner::enter(prefetch);
 
         // Get chunks not ready yet, also marking them as in-flight.
         let bitmap = self

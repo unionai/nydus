@@ -8,6 +8,7 @@ use std::fs::OpenOptions;
 use std::io::Result;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use tokio::runtime::Runtime;
 
@@ -247,8 +248,12 @@ impl FileCacheEntry {
                 Arc::new(BlobStateMap::from(NoopChunkMap::new(true))) as Arc<dyn ChunkMap>;
             (file, None, chunk_map, true, true, false)
         } else {
-            let (chunk_map, is_direct_chunkmap) =
-                Self::create_chunk_map(mgr, &blob_info, &blob_file_path)?;
+            let (chunk_map, is_direct_chunkmap) = Self::create_chunk_map(
+                mgr,
+                &blob_info,
+                &blob_file_path,
+                reader.retry_policy().max_read_time(),
+            )?;
             // Validation is supported by RAFS v5 (which has no meta_ci) or v6 with chunk digest array.
             // External blobs carry no chunk digest, so they can't be validated by digest.
             let validation_supported = !blob_info.meta_ci_is_valid()
@@ -380,6 +385,7 @@ impl FileCacheEntry {
         mgr: &FileCacheMgr,
         blob_info: &BlobInfo,
         blob_file: &str,
+        max_inflight_wait: Duration,
     ) -> Result<(Arc<dyn ChunkMap>, bool)> {
         // The builder now records the number of chunks in the blob table, so we can
         // use IndexedChunkMap as a chunk map, but for the old Nydus bootstrap, we
@@ -390,13 +396,19 @@ impl FileCacheEntry {
             || blob_info.has_feature(BlobFeatures::_V5_NO_EXT_BLOB_TABLE)
         {
             direct_chunkmap = false;
-            Arc::new(BlobStateMap::from(DigestedChunkMap::new()))
+            Arc::new(
+                BlobStateMap::from(DigestedChunkMap::new())
+                    .with_max_inflight_wait(max_inflight_wait),
+            )
         } else {
-            Arc::new(BlobStateMap::from(IndexedChunkMap::new(
-                &format!("{blob_file}{BLOB_DATA_FILE_SUFFIX}"),
-                blob_info.chunk_count(),
-                true,
-            )?))
+            Arc::new(
+                BlobStateMap::from(IndexedChunkMap::new(
+                    &format!("{blob_file}{BLOB_DATA_FILE_SUFFIX}"),
+                    blob_info.chunk_count(),
+                    true,
+                )?)
+                .with_max_inflight_wait(max_inflight_wait),
+            )
         };
 
         Ok((chunk_map, direct_chunkmap))

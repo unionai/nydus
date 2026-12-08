@@ -1215,7 +1215,8 @@ impl Registry {
             repo: config.repo.clone(),
             cached_auth,
             cached_config_auth: Cache::new(auth.clone().unwrap_or_default()),
-            retry_policy: RetryPolicy::new(retry_limit),
+            retry_policy: RetryPolicy::new(retry_limit)
+                .with_request_timeout(Duration::from_secs(config.timeout as u64)),
             skip_verify: config.skip_verify,
             blob_url_scheme: config.blob_url_scheme.clone(),
             blob_redirected_host: config.blob_redirected_host.clone(),
@@ -2742,6 +2743,7 @@ mod tests {
                 retry_limit,
                 backoff_base: TEST_BACKOFF_BASE,
                 backoff_cap: TEST_BACKOFF_CAP,
+                request_timeout: Duration::ZERO,
             },
             skip_verify: false,
             blob_url_scheme: String::new(),
@@ -3103,5 +3105,86 @@ mod tests {
         assert_eq!(err.classify(), ErrorClass::HostHeld);
         assert_eq!(registry.requests().len(), 1);
         assert!(auth.requests().is_empty());
+    }
+
+    /// Reads chunk 0 through `map` the way the blob cache does: wait for an in-flight read of
+    /// it, and fetch it from `reader` if there is none or the wait times out.
+    fn cached_read(
+        map: &crate::cache::state::BlobStateMap<crate::cache::state::IndexedChunkMap, u32>,
+        reader: &RegistryReader,
+    ) {
+        use crate::cache::state::ChunkMap;
+        let chunk = crate::test::MockChunkInfo::new();
+        match map.check_ready_and_mark_pending(&chunk) {
+            Ok(true) => {}
+            Ok(false) => {
+                read_blob_16(reader).unwrap();
+                map.set_ready_and_clear_pending(&chunk).unwrap();
+            }
+            Err(crate::StorageError::Timeout) => {
+                read_blob_16(reader).unwrap();
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+
+    /// Two reads of one chunk while the host is held for longer than
+    /// `SINGLE_INFLIGHT_WAIT_TIMEOUT`, the first by a prefetch if `prefetch`. Returns the number
+    /// of requests sent.
+    fn concurrent_reads_of_held_chunk(id: &str, prefetch: bool) -> usize {
+        use crate::cache::state::{BlobStateMap, ChunkMap, IndexedChunkMap, PrefetchOwner};
+
+        let registry = ScriptedRegistry::start(|_| blob_ok());
+        let reader = scripted_reader(id, &registry, 8);
+        let tmp_file = vmm_sys_util::tempfile::TempFile::new().unwrap();
+        let map = BlobStateMap::from(
+            IndexedChunkMap::new(tmp_file.as_path().to_str().unwrap(), 1, true).unwrap(),
+        )
+        .with_max_inflight_wait(reader.retry_policy().max_read_time());
+        crate::backend::hold::HOST_HOLDS.hold(
+            &registry.host(),
+            std::time::Instant::now() + Duration::from_millis(2500),
+        );
+
+        thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                let _owner = PrefetchOwner::enter(prefetch);
+                if prefetch {
+                    // A prefetch doesn't send to a held host: it waits out the hold here, as
+                    // a slow prefetch would, before fetching.
+                    let chunk = crate::test::MockChunkInfo::new();
+                    assert!(!map.check_ready_and_mark_pending(&chunk).unwrap());
+                    thread::sleep(Duration::from_millis(2600));
+                    read_blob_16(&reader).unwrap();
+                    map.set_ready_and_clear_pending(&chunk).unwrap();
+                } else {
+                    cached_read(&map, &reader);
+                }
+            });
+            while !map.is_pending(&crate::test::MockChunkInfo::new()).unwrap() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let second = scope.spawn(|| cached_read(&map, &reader));
+            first.join().unwrap();
+            second.join().unwrap();
+        });
+        registry.requests().len()
+    }
+
+    #[test]
+    fn test_concurrent_reads_of_held_chunk_send_one_request() {
+        assert_eq!(
+            concurrent_reads_of_held_chunk("/test-held-chunk-read", false),
+            1
+        );
+    }
+
+    #[test]
+    fn test_read_of_chunk_prefetch_holds_past_timeout_fetches_it_too() {
+        // As before, a read waits SINGLE_INFLIGHT_WAIT_TIMEOUT for a prefetch, then fetches.
+        assert_eq!(
+            concurrent_reads_of_held_chunk("/test-held-chunk-prefetch", true),
+            2
+        );
     }
 }

@@ -41,8 +41,7 @@ thread_local! {
     pub static LAST_FALLBACK_AT: RefCell<SystemTime> = const { RefCell::new(UNIX_EPOCH) };
 }
 
-/// Longest `Retry-After` honored; a server asking for more gets this.
-pub const RETRY_AFTER_MAX: Duration = Duration::from_secs(60);
+pub use crate::backend::hold::RETRY_AFTER_MAX;
 
 /// A response whose HTTP status means the request failed.
 #[derive(Debug)]

@@ -4,12 +4,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::any::Any;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::hash::Hash;
 use std::io::Result;
-use std::sync::{Arc, Condvar, Mutex, WaitTimeoutResult};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::cache::state::{BlobRangeMap, ChunkIndexGetter, ChunkMap, IndexedChunkMap, RangeMap};
 use crate::cache::SINGLE_INFLIGHT_WAIT_TIMEOUT;
@@ -22,9 +23,35 @@ enum Status {
     Complete,
 }
 
+thread_local! {
+    static PREFETCHING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While alive, the chunks the current thread marks pending are owned by a prefetch.
+pub(crate) struct PrefetchOwner {
+    prev: bool,
+}
+
+impl PrefetchOwner {
+    /// Marks the chunks this thread marks pending as owned by a prefetch, if `prefetch`.
+    pub(crate) fn enter(prefetch: bool) -> Self {
+        PrefetchOwner {
+            prev: PREFETCHING.with(|p| p.replace(prefetch || p.get())),
+        }
+    }
+}
+
+impl Drop for PrefetchOwner {
+    fn drop(&mut self) {
+        PREFETCHING.with(|p| p.set(self.prev));
+    }
+}
+
 struct Slot {
     state: Mutex<Status>,
     condvar: Condvar,
+    /// Whether a prefetch owns the in-flight chunk.
+    prefetch: bool,
 }
 
 impl Slot {
@@ -32,6 +59,7 @@ impl Slot {
         Slot {
             state: Mutex::new(Status::Inflight),
             condvar: Condvar::new(),
+            prefetch: PREFETCHING.with(|p| p.get()),
         }
     }
 
@@ -45,17 +73,41 @@ impl Slot {
         self.notify();
     }
 
-    fn wait_for_inflight(&self, timeout: Duration) -> StorageResult<Status> {
+    /// Waits for the owner of the in-flight chunk to finish, and returns `StorageError::Timeout`
+    /// if it doesn't in time, after which the caller fetches the chunk itself.
+    ///
+    /// A prefetch owner gets `SINGLE_INFLIGHT_WAIT_TIMEOUT`. Any other owner is a read that may be
+    /// waiting out a backoff or a host's hold after a 429, so the wait goes on, in steps of
+    /// `SINGLE_INFLIGHT_WAIT_TIMEOUT`, while the chunk is in flight, up to `max_wait` in all.
+    /// Fetching the chunk instead would only send another request to a host that is rate
+    /// limiting.
+    fn wait_for_inflight(&self, max_wait: Duration) -> StorageResult<Status> {
+        let step = Duration::from_millis(SINGLE_INFLIGHT_WAIT_TIMEOUT);
+        let start = Instant::now();
+        let deadline = start
+            + if self.prefetch {
+                step
+            } else {
+                max_wait.max(step)
+            };
         let mut state = self.state.lock().unwrap();
-        let mut tor: WaitTimeoutResult;
 
         while *state == Status::Inflight {
-            // Do not expect poisoned lock, so unwrap here.
-            let r = self.condvar.wait_timeout(state, timeout).unwrap();
-            state = r.0;
-            tor = r.1;
-            if tor.timed_out() {
+            let now = Instant::now();
+            if now >= deadline {
                 return Err(StorageError::Timeout);
+            }
+            // Do not expect poisoned lock, so unwrap here.
+            let (guard, result) = self
+                .condvar
+                .wait_timeout(state, (deadline - now).min(step))
+                .unwrap();
+            state = guard;
+            if result.timed_out() && *state == Status::Inflight && Instant::now() < deadline {
+                debug!(
+                    "still waiting for an in-flight chunk after {:?}",
+                    start.elapsed()
+                );
             }
         }
 
@@ -73,6 +125,17 @@ impl Slot {
 pub struct BlobStateMap<C, I> {
     c: C,
     inflight_tracer: Mutex<HashMap<I, Arc<Slot>>>,
+    /// Longest wait for a chunk that a read, not a prefetch, has in flight.
+    max_inflight_wait: Duration,
+}
+
+impl<C, I> BlobStateMap<C, I> {
+    /// Sets the longest wait for a chunk that a read, not a prefetch, has in flight: the longest
+    /// the backend's read can take. It is `SINGLE_INFLIGHT_WAIT_TIMEOUT` by default.
+    pub fn with_max_inflight_wait(mut self, max_wait: Duration) -> Self {
+        self.max_inflight_wait = max_wait;
+        self
+    }
 }
 
 impl<C, I> From<C> for BlobStateMap<C, I>
@@ -84,6 +147,7 @@ where
         Self {
             c,
             inflight_tracer: Mutex::new(HashMap::new()),
+            max_inflight_wait: Duration::from_millis(SINGLE_INFLIGHT_WAIT_TIMEOUT),
         }
     }
 }
@@ -114,7 +178,7 @@ where
 
         if let Some(i) = guard.get(&index).cloned() {
             drop(guard);
-            let result = i.wait_for_inflight(Duration::from_millis(SINGLE_INFLIGHT_WAIT_TIMEOUT));
+            let result = i.wait_for_inflight(self.max_inflight_wait);
             if let Err(StorageError::Timeout) = result {
                 warn!(
                     "Waiting for backend IO expires. chunk index {}, compressed offset {}",
@@ -238,8 +302,7 @@ impl RangeMap for BlobStateMap<IndexedChunkMap, u32> {
         for index in start..end {
             if let Some(i) = guard.get(&index).cloned() {
                 drop(guard);
-                let result =
-                    i.wait_for_inflight(Duration::from_millis(SINGLE_INFLIGHT_WAIT_TIMEOUT));
+                let result = i.wait_for_inflight(self.max_inflight_wait);
                 if let Err(StorageError::Timeout) = result {
                     warn!(
                         "Waiting for range backend IO expires. chunk index {}. range[{}, {}]",
@@ -336,8 +399,7 @@ impl RangeMap for BlobStateMap<BlobRangeMap, u64> {
             let idx = (index as u64) << self.c.shift;
             if let Some(i) = guard.get(&idx).cloned() {
                 drop(guard);
-                let result =
-                    i.wait_for_inflight(Duration::from_millis(SINGLE_INFLIGHT_WAIT_TIMEOUT));
+                let result = i.wait_for_inflight(self.max_inflight_wait);
                 if let Err(StorageError::Timeout) = result {
                     warn!(
                         "Waiting for range backend IO expires. chunk index {}. range[{}, {}]",
@@ -362,6 +424,7 @@ impl BlobStateMap<BlobRangeMap, u64> {
         Self {
             c: map,
             inflight_tracer: Mutex::new(HashMap::new()),
+            max_inflight_wait: Duration::from_millis(SINGLE_INFLIGHT_WAIT_TIMEOUT),
         }
     }
 }
@@ -794,5 +857,103 @@ pub(crate) mod tests {
         assert!(map.is_range_ready(0, 1).unwrap());
         assert!(map.is_range_ready(9, 1).unwrap());
         assert!(map.is_range_all_ready());
+    }
+
+    fn chunk(index: u32) -> Arc<dyn BlobChunkInfo> {
+        let mut c = MockChunkInfo::new();
+        c.index = index;
+        Arc::new(c)
+    }
+
+    /// Marks chunk 0 pending on another thread, as a prefetch if `prefetch`, and makes it ready
+    /// after `owner_time`. Returns how long `check_ready_and_mark_pending()` waits for it, and
+    /// what it returns.
+    fn wait_for_owner(
+        max_wait: Duration,
+        prefetch: bool,
+        owner_time: Duration,
+    ) -> (Duration, StorageResult<bool>) {
+        let tmp_file = TempFile::new().unwrap();
+        let map = Arc::new(
+            BlobStateMap::from(
+                IndexedChunkMap::new(tmp_file.as_path().to_str().unwrap(), 10, true).unwrap(),
+            )
+            .with_max_inflight_wait(max_wait),
+        );
+        let (marked, wait_marked) = std::sync::mpsc::channel();
+        let owner_map = map.clone();
+        let owner = thread::spawn(move || {
+            let _owner = PrefetchOwner::enter(prefetch);
+            assert!(!owner_map
+                .check_ready_and_mark_pending(chunk(0).as_ref())
+                .unwrap());
+            marked.send(()).unwrap();
+            thread::sleep(owner_time);
+            owner_map
+                .set_ready_and_clear_pending(chunk(0).as_ref())
+                .unwrap();
+        });
+        wait_marked.recv().unwrap();
+
+        let start = Instant::now();
+        let result = map.check_ready_and_mark_pending(chunk(0).as_ref());
+        let waited = start.elapsed();
+        owner.join().unwrap();
+        (waited, result)
+    }
+
+    #[test]
+    fn test_wait_for_read_owner_past_single_timeout() {
+        let (waited, result) =
+            wait_for_owner(Duration::from_secs(10), false, Duration::from_millis(3000));
+        assert!(result.unwrap());
+        assert!(waited >= Duration::from_millis(2900), "{waited:?}");
+    }
+
+    #[test]
+    fn test_wait_for_prefetch_owner_times_out_as_before() {
+        let (waited, result) =
+            wait_for_owner(Duration::from_secs(10), true, Duration::from_millis(3000));
+        assert!(matches!(result, Err(StorageError::Timeout)));
+        assert!(
+            waited >= Duration::from_millis(SINGLE_INFLIGHT_WAIT_TIMEOUT)
+                && waited < Duration::from_millis(2900),
+            "{waited:?}"
+        );
+    }
+
+    #[test]
+    fn test_wait_for_read_owner_gives_up_after_max_wait() {
+        let (waited, result) = wait_for_owner(
+            Duration::from_millis(2500),
+            false,
+            Duration::from_millis(4000),
+        );
+        assert!(matches!(result, Err(StorageError::Timeout)));
+        assert!(
+            waited >= Duration::from_millis(2500) && waited < Duration::from_millis(3500),
+            "{waited:?}"
+        );
+    }
+
+    #[test]
+    fn test_prefetch_owner_scope() {
+        let tmp_file = TempFile::new().unwrap();
+        let map = BlobStateMap::from(
+            IndexedChunkMap::new(tmp_file.as_path().to_str().unwrap(), 10, true).unwrap(),
+        );
+        {
+            let _outer = PrefetchOwner::enter(true);
+            {
+                // A nested on-demand scope inside a prefetch is still the prefetch.
+                let _inner = PrefetchOwner::enter(false);
+                map.check_ready_and_mark_pending(chunk(1).as_ref()).unwrap();
+            }
+            map.check_ready_and_mark_pending(chunk(2).as_ref()).unwrap();
+        }
+        map.check_ready_and_mark_pending(chunk(3).as_ref()).unwrap();
+        let slots = map.inflight_tracer.lock().unwrap();
+        assert!(slots[&1].prefetch && slots[&2].prefetch);
+        assert!(!slots[&3].prefetch);
     }
 }

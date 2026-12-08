@@ -12,6 +12,9 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+/// Longest `Retry-After` honored; a server asking for more gets this.
+pub const RETRY_AFTER_MAX: Duration = Duration::from_secs(60);
+
 /// Longest jitter added to the end of a hold, so the reads waiting for it don't all send at once.
 pub const HOST_HOLD_JITTER_MAX: Duration = Duration::from_millis(250);
 

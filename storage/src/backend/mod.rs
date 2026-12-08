@@ -343,6 +343,8 @@ pub struct RetryPolicy {
     pub retry_limit: u8,
     pub backoff_base: Duration,
     pub backoff_cap: Duration,
+    /// Longest a single request may take, or zero if the backend doesn't bound it.
+    pub request_timeout: Duration,
 }
 
 impl RetryPolicy {
@@ -352,7 +354,27 @@ impl RetryPolicy {
             retry_limit,
             backoff_base: RETRY_BACKOFF_BASE,
             backoff_cap: RETRY_BACKOFF_CAP,
+            request_timeout: Duration::ZERO,
         }
+    }
+
+    /// Sets the longest a single request may take.
+    pub fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
+        self.request_timeout = request_timeout;
+        self
+    }
+
+    /// The longest an on-demand read can take: its backoffs, and for each attempt the longest
+    /// wait for its host's hold and one request. An attempt that sends several requests, such as
+    /// one that fetches a token or follows a redirect, can take longer.
+    pub fn max_read_time(&self) -> Duration {
+        let backoffs: Duration = (0..self.retry_limit as u32)
+            .map(|n| self.max_backoff(n))
+            .sum();
+        let longest_hold =
+            self.backoff_cap.max(self::hold::RETRY_AFTER_MAX) + self::hold::HOST_HOLD_JITTER_MAX;
+        let attempts = self.retry_limit as u32 + 1;
+        backoffs + (longest_hold + self.request_timeout) * attempts
     }
 
     /// The longest wait before retry `n`, counting from 0: `min(cap, base * 2^n)`.
@@ -1064,6 +1086,7 @@ mod tests {
             retry_limit,
             backoff_base: Duration::from_millis(20),
             backoff_cap: Duration::from_millis(80),
+            request_timeout: Duration::ZERO,
         }
     }
 
@@ -1080,6 +1103,17 @@ mod tests {
         // The worst-case sleep of a read with retry_limit 8.
         let worst: Duration = (0..8).map(|n| policy.max_backoff(n)).sum();
         assert_eq!(worst, Duration::from_millis(91_500));
+        // Plus, for each of the 9 attempts, a hold of 60.25 s and a 5 s request.
+        assert_eq!(
+            policy
+                .with_request_timeout(Duration::from_secs(5))
+                .max_read_time(),
+            Duration::from_millis(91_500 + 9 * 65_250)
+        );
+        assert_eq!(
+            RetryPolicy::new(0).max_read_time(),
+            Duration::from_millis(60_250)
+        );
         // No overflow however many retries.
         assert_eq!(policy.max_backoff(40), RETRY_BACKOFF_CAP);
         assert_eq!(policy.max_backoff(u32::MAX), RETRY_BACKOFF_CAP);

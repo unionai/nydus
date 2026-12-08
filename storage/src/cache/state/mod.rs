@@ -39,6 +39,7 @@ use crate::device::BlobChunkInfo;
 use crate::StorageResult;
 
 pub use blob_state_map::BlobStateMap;
+pub(crate) use blob_state_map::PrefetchOwner;
 pub use digested_chunk_map::DigestedChunkMap;
 pub use indexed_chunk_map::IndexedChunkMap;
 pub use noop_chunk_map::NoopChunkMap;
