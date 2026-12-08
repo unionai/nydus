@@ -104,6 +104,7 @@ pub struct HttpProxy {
     path: String,
     client: Client,
     metrics: Option<Arc<BackendMetrics>>,
+    retry_limit: u8,
 }
 
 /// HttpProxyReader is a BlobReader to implement the HttpProxy backend driver.
@@ -111,6 +112,7 @@ pub struct HttpProxyReader {
     client: Client,
     uri: Uri,
     metrics: Arc<BackendMetrics>,
+    retry_limit: u8,
 }
 
 #[derive(Clone)]
@@ -293,6 +295,10 @@ impl BlobReader for HttpProxyReader {
     fn metrics(&self) -> &nydus_utils::metrics::BackendMetrics {
         &self.metrics
     }
+
+    fn retry_limit(&self) -> u8 {
+        self.retry_limit
+    }
 }
 
 impl HttpProxy {
@@ -317,6 +323,7 @@ impl HttpProxy {
             path: config.path.to_string(),
             client,
             metrics: id.map(|i| BackendMetrics::new(i, "http-proxy")),
+            retry_limit: config.retry_limit,
         })
     }
 }
@@ -358,6 +365,7 @@ impl BlobBackend for HttpProxy {
             client: self.client.clone(),
             uri,
             metrics: self.metrics.as_ref().unwrap().clone(),
+            retry_limit: self.retry_limit,
         });
         Ok(reader)
     }
@@ -458,6 +466,20 @@ mod tests {
                     .unwrap(),
             ),
         }
+    }
+
+    #[test]
+    fn test_reader_takes_the_configured_retry_limit() {
+        let config = HttpProxyConfig {
+            addr: "http://127.0.0.1:1".to_string(),
+            path: "/blobs".to_string(),
+            retry_limit: 4,
+            ..Default::default()
+        };
+        let backend = HttpProxy::new(&config, Some("test-http-proxy-retry-limit")).unwrap();
+        let reader = backend.get_reader("blob").unwrap();
+        assert_eq!(reader.retry_limit(), 4);
+        assert_eq!(reader.retry_policy().retry_limit, 4);
     }
 
     #[test]
