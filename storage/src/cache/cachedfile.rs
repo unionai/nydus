@@ -1207,17 +1207,10 @@ impl FileCacheEntry {
         let mut state = FileIoMergeState::new();
         let mut cursor = MemSliceCursor::new(buffers);
         let mut total_read: usize = 0;
-        for (idx, req) in requests.iter().enumerate() {
-            total_read += self
-                .dispatch_one_range(req, &mut cursor, &mut state)
-                .inspect_err(|_e| {
-                    // dispatch_one_range() released what it marked in the failed range.
-                    for req in requests.iter().skip(idx + 1) {
-                        for chunk in req.chunks.iter() {
-                            self.update_chunk_pending_status(chunk.as_ref(), false);
-                        }
-                    }
-                })?;
+        for req in requests.iter() {
+            // On failure, dispatch_one_range() has released the chunks it marked pending. The
+            // later ranges' chunks aren't this read's to release: it never marked them.
+            total_read += self.dispatch_one_range(req, &mut cursor, &mut state)?;
             state.reset();
         }
 
@@ -2514,29 +2507,29 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_failed_read_releases_its_chunk() {
+    /// A cache entry for a blob of two chunks whose metadata failed to load, so every read that
+    /// needs it fails after marking its chunks pending.
+    fn entry_without_meta(
+        dir: &vmm_sys_util::tempdir::TempDir,
+    ) -> (FileCacheEntry, Arc<dyn ChunkMap>, Arc<BlobInfo>) {
         use crate::cache::state::{BlobStateMap, IndexedChunkMap};
-        use crate::device::{BlobIoChunk, BlobIoDesc};
         use crate::meta::tests::DummyBlobReader;
         use nydus_utils::metrics::BackendMetrics;
-        use vmm_sys_util::tempdir::TempDir;
         use vmm_sys_util::tempfile::TempFile;
 
-        let dir = TempDir::new().unwrap();
         let blob_info = Arc::new(BlobInfo::new(
             0,
             "blob".to_string(),
-            0x1000,
-            0x1000,
+            0x200000,
+            0x200000,
             RAFS_DEFAULT_CHUNK_SIZE as u32,
-            1,
+            2,
             BlobFeatures::ALIGNED | BlobFeatures::INLINED_FS_META | BlobFeatures::CHUNK_INFO_V2,
         ));
         let map_file = dir.as_path().join("chunk_map");
         // A reader that found the chunk pending would wait this long for it.
         let chunk_map: Arc<dyn ChunkMap> = Arc::new(
-            BlobStateMap::from(IndexedChunkMap::new(map_file.to_str().unwrap(), 1, true).unwrap())
+            BlobStateMap::from(IndexedChunkMap::new(map_file.to_str().unwrap(), 2, true).unwrap())
                 .with_max_inflight_wait(Duration::from_secs(30)),
         );
         // The blob's metadata failed to load and won't be retried for an hour, so every read
@@ -2580,8 +2573,8 @@ mod tests {
             workers: Arc::new(
                 AsyncWorkerMgr::new(metrics.clone(), prefetch_config.clone()).unwrap(),
             ),
-            blob_compressed_size: 0x1000,
-            blob_uncompressed_size: 0x1000,
+            blob_compressed_size: 0x200000,
+            blob_uncompressed_size: 0x200000,
             is_get_blob_object_supported: false,
             is_raw_data: false,
             is_cache_encrypted: false,
@@ -2596,6 +2589,16 @@ mod tests {
             prefetch_config,
         };
 
+        (entry, chunk_map, blob_info)
+    }
+
+    #[test]
+    fn test_failed_read_releases_its_chunk() {
+        use crate::device::{BlobIoChunk, BlobIoDesc};
+        use vmm_sys_util::tempdir::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let (entry, chunk_map, blob_info) = entry_without_meta(&dir);
         let chunk: Arc<dyn BlobChunkInfo> = Arc::new(MockChunkInfo {
             compress_size: 0x1000,
             uncompress_size: 0x1000,
@@ -2617,6 +2620,52 @@ mod tests {
         assert!(read().is_err());
         assert!(start.elapsed() < Duration::from_secs(5));
         assert!(!chunk_map.is_pending(chunk.as_ref()).unwrap());
+    }
+
+    #[test]
+    fn test_failed_read_leaves_its_later_ranges_alone() {
+        use crate::device::{BlobIoChunk, BlobIoDesc};
+        use vmm_sys_util::tempdir::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let (entry, chunk_map, blob_info) = entry_without_meta(&dir);
+        let first: Arc<dyn BlobChunkInfo> = Arc::new(MockChunkInfo {
+            index: 0,
+            compress_size: 0x1000,
+            uncompress_size: 0x1000,
+            ..Default::default()
+        });
+        // Far enough from the first chunk to be a separate range of the read.
+        let later: Arc<dyn BlobChunkInfo> = Arc::new(MockChunkInfo {
+            index: 1,
+            compress_offset: 0x100000,
+            uncompress_offset: 0x100000,
+            compress_size: 0x1000,
+            uncompress_size: 0x1000,
+            ..Default::default()
+        });
+        // Another read has the later chunk in flight.
+        assert!(!chunk_map
+            .check_ready_and_mark_pending(later.as_ref())
+            .unwrap());
+
+        let mut bios = vec![
+            BlobIoDesc::new(
+                blob_info.clone(),
+                BlobIoChunk::from(first.clone()),
+                0,
+                0x1000,
+                true,
+            ),
+            BlobIoDesc::new(blob_info, BlobIoChunk::from(later.clone()), 0, 0x1000, true),
+        ];
+        let mut buf = vec![0u8; 0x2000];
+        let buffers = [unsafe { FileVolatileSlice::from_raw_ptr(buf.as_mut_ptr(), buf.len()) }];
+        assert!(entry.read_iter(&mut bios, &buffers).is_err());
+
+        // The failed range's chunk is released, and the other read's mark is left in place.
+        assert!(!chunk_map.is_pending(first.as_ref()).unwrap());
+        assert!(chunk_map.is_pending(later.as_ref()).unwrap());
     }
 
     #[test]
